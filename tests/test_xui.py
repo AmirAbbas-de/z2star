@@ -128,20 +128,13 @@ from app.services.xui import XUIPanel  # noqa: E402
 
 
 class RecordingTransport(httpx.AsyncBaseTransport):
-    """پنل legacy شبیه‌سازی‌شده: بدون /csrf-token؛ صفحه ورود HTML؛ APIهای JSON."""
-
     def __init__(self):
         self.paths = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.paths.append(request.url.path)
-        path = request.url.path
-        if path.endswith("/login") and request.method == "POST":
+        if request.url.path.endswith("/login"):
             return httpx.Response(200, json={"success": True}, headers={"set-cookie": "s=1"})
-        if path.endswith("/csrf-token"):
-            return httpx.Response(404, content=b"<html>not found</html>")
-        if path == "/" or path.endswith("/"):
-            return httpx.Response(200, content=b"<html>login page</html>", headers={"set-cookie": "s=1"})
         return httpx.Response(200, json={"success": True, "obj": []})
 
 
@@ -156,10 +149,8 @@ async def test_base_path_prefix_is_kept():
         assert inbounds == []
     finally:
         await panel.close()
-    assert transport.paths[0] == "/tz5qT4hdmSuFuWSjj1/csrf-token"
-    assert "/tz5qT4hdmSuFuWSjj1/" in transport.paths
-    assert transport.paths[-2] == "/tz5qT4hdmSuFuWSjj1/login"
-    assert transport.paths[-1] == "/tz5qT4hdmSuFuWSjj1/panel/api/inbounds/list"
+    assert transport.paths[0] == "/tz5qT4hdmSuFuWSjj1/login"
+    assert transport.paths[1] == "/tz5qT4hdmSuFuWSjj1/panel/api/inbounds/list"
 
 
 @pytest.mark.asyncio
@@ -172,7 +163,7 @@ async def test_no_base_path():
         await panel.get_inbounds()
     finally:
         await panel.close()
-    assert transport.paths == ["/csrf-token", "/", "/login", "/panel/api/inbounds/list"]
+    assert transport.paths == ["/login", "/panel/api/inbounds/list"]
 
 
 @pytest.mark.asyncio
