@@ -10,7 +10,15 @@
 - TLS به‌صورت پیش‌فرض تایید می‌شود؛ فقط با پارامتر verify_ssl=False خاموش می‌گردد.
 - هیچ اعتبارنامه یا کوکی‌ای لاگ یا در پیام خطا قرار نمی‌گیرد.
 
-مسیرهای API مطابق 3x-ui (MHSanaei):
+مسیرهای API مطابق 3x-ui (MHSanaei) — دو فلوور:
+
+**نسخه 3.x (مثل v3.11.0):** میدل‌ور CSRF پنل (internal/web/middleware/security.go) همه POSTهای
+سشن‌محور — شامل خود POST /login — را بدون هدر X-CSRF-Token با 403 رد می‌کند. کوکی سشن «3x-ui»
+با Path برابر مسیر نصب پنل ست می‌شود (internal/web/session/session.go). مسیر عمومی GET /csrf-token
+کوکی می‌سازد و توکن را برمی‌گرداند. مسیرهای کلاینت: /panel/api/clients/{add,update/:email,
+del/:email,resetTraffic/:email,traffic/:email} با payload مدل model.Client (tgId عددی).
+
+**نسخه 2.x (legacy):**
 - ورود:  POST {base}/login
 - لیست اینباند:  GET {base}/panel/api/inbounds/list
 - افزودن کلاینت:  POST {base}/panel/inbound/addClient   body: {"id": <inbound_id>, "settings": "<json string>"}
@@ -19,11 +27,14 @@
 - ترافیک کلاینت:  GET  {base}/panel/api/inbounds/getClientTraffics/<email>
 - ریست ترافیک:    POST {base}/panel/inbounds/<inbound_id>/<email>/resetTraffic
   (در برخی نسخه‌ها بدون s:  /panel/inbound/<inbound_id>/<email>/resetTraffic — به‌صورت خودکار fallback می‌شود)
+
+تشخیص نسخه خودکار است (وجود endpoint کافی csrf-token).
 """
 from __future__ import annotations
 
 import base64
 import json
+import logging
 import secrets
 import time
 import uuid as uuidlib
@@ -31,6 +42,8 @@ from typing import Any
 from urllib.parse import quote, urlencode, urlparse
 
 import httpx
+
+log = logging.getLogger(__name__)
 
 
 class XUIError(Exception):
@@ -44,12 +57,26 @@ class XUIError(Exception):
       bad_response پاسخ نامعتبر (JSON غیر dict یا خالی)
       panel        پیام خطای برگشتی از خود پنل
       generic      سایر
+
+    stage مشخص می‌کند خطا در کدام مرحله رخ داده:
+      session_init  مقداردهی اولیه سشن (دریافت کوکی/توکن)
+      login         ارسال اعتبارنامه
+      api           درخواست محافظت‌شده پس از ورود
     """
 
-    def __init__(self, message: str, kind: str = "generic", status: int | None = None):
+    def __init__(self, message: str, kind: str = "generic", status: int | None = None, stage: str = "api"):
         super().__init__(message)
         self.kind = kind
         self.status = status
+        self.stage = stage
+
+    @property
+    def stage_fa(self) -> str:
+        return {
+            "session_init": "مقداردهی سشن با پنل",
+            "login": "ورود به پنل",
+            "api": "فراخوانی API پنل",
+        }.get(self.stage, self.stage)
 
 
 # پسوندهای شناخته‌شده‌ای که اگر در انتهای آدرس پنل باشند حذف می‌شوند تا سگمنت تکراری ساخته نشود
@@ -133,7 +160,11 @@ class XUIPanel:
         self.password = password
         self.verify_ssl = bool(verify_ssl)
         self._logged_in = False
-        self._reset_traffic_path: str | None = None  # مسیری که در این پنل جواب داد
+        self._session_ready = False
+        # نسخه API پنل: v3 (3x-ui >= 3.x با CSRF و مسیرهای /panel/api/clients/...) یا legacy (2.x)
+        self.api_flavor: str | None = None
+        self._csrf_token: str | None = None
+        self._reset_traffic_path: str | None = None  # مسیری که در این پنل جواب داد (legacy)
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout,
@@ -203,11 +234,32 @@ class XUIPanel:
 
     # ---------- HTTP ----------
 
-    async def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
+    async def _send(self, method: str, path: str, *, stage: str = "api", **kwargs) -> httpx.Response:
+        headers = dict(kwargs.pop("headers", None) or {})
+        # در 3x-ui نسخه 3.x همه متدهای unsafe نیاز به توکن CSRF دارند (هدر X-CSRF-Token)
+        if (
+            self.api_flavor == "v3"
+            and method.upper() not in ("GET", "HEAD", "OPTIONS")
+            and self._csrf_token
+            and "X-CSRF-Token" not in headers
+        ):
+            headers["X-CSRF-Token"] = self._csrf_token
+        if method.upper() not in ("GET", "HEAD", "OPTIONS"):
+            headers.setdefault("Origin", self.base_url)
+            headers.setdefault("Referer", f"{self.display_url}/")
         try:
-            return await self._client.request(method, self._p(path), **kwargs)
+            resp = await self._client.request(method, self._p(path), headers=headers, **kwargs)
         except httpx.HTTPError as e:
             raise self._network_error(e) from e
+        log.info(
+            "xui %s %s -> %s (%s, cookies=%d)",
+            method,
+            stage,
+            resp.status_code,
+            resp.headers.get("content-type", "unknown").split(";")[0],
+            len(self._client.cookies),
+        )
+        return resp
 
     async def _read_json(self, resp: httpx.Response) -> tuple[str, dict | None]:
         """نوع پاسخ: json | html | invalid  +  dict در صورت JSON."""
@@ -224,23 +276,77 @@ class XUIPanel:
 
     # ---------- auth ----------
 
-    async def login(self) -> dict:
-        try:
-            resp = await self._client.post(
-                self._p("/login"), data={"username": self.username, "password": self.password}
+    async def init_session(self) -> None:
+        """مقداردهی اولیه سشن: دریافت کوکی سشن و (در 3x-ui نسخه 3.x) توکن CSRF.
+
+        در نسخه 3.x مسیر عمومی GET /csrf-token وجود دارد که کوکی سشن را می‌سازد و
+        توکن CSRF را در سشن ذخیره و در پاسخ برمی‌گرداند؛ بدون آن هر POST (حتی خود
+        /login) با 403 رد می‌شود.
+        در نسخه‌های قدیمی‌تر (legacy 2.x) این مسیر وجود ندارد → GET صفحه ورود برای
+        گرفتن کوکی کافی است و CSRF وجود ندارد.
+        """
+        stage = "session_init"
+        # تلاش برای مسیر csrf-token (نسخه 3.x)؛ با trailing slash مشکلی نداریم چون مسیر دقیق است
+        resp = await self._send("GET", "/csrf-token", stage=stage)
+        kind, data = await self._read_json(resp)
+        if kind == "json" and resp.status_code == 200 and data.get("success") and data.get("obj"):
+            self.api_flavor = "v3"
+            self._csrf_token = str(data["obj"])
+            self._session_ready = True
+            log.info("xui session initialized (v3 API, CSRF token acquired)")
+            return
+
+        # legacy 2.x: صفحه ورود را بگیر تا کوکی سشن ساخته شود
+        resp = await self._send("GET", "/", stage=stage)
+        kind, _ = await self._read_json(resp)
+        if kind == "html" and resp.status_code == 200:
+            self.api_flavor = "legacy"
+            self._session_ready = True
+            log.info("xui session initialized (legacy API)")
+            return
+        if kind == "html":
+            raise XUIError(
+                f"مقداردهی سشن با پنل ناموفق بود (HTTP {resp.status_code}). "
+                "آدرس پنل را دقیقا مثل آدرس ورود در مرورگر وارد کنید (با پورت و مسیر نصب). "
+                "اگر پشت WAF/فایروال است، IP سرور را مجاز کنید.",
+                kind="url",
+                status=resp.status_code,
+                stage=stage,
             )
-        except httpx.HTTPError as e:
-            raise self._network_error(e) from e
+        raise XUIError(
+            f"مقداردهی سشن با پنل ممکن نشد (HTTP {resp.status_code}, پاسخ غیر HTML). "
+            "آدرس وارد‌شده احتمالا یک API یا سرویس دیگر است، نه صفحه پنل 3x-ui.",
+            kind="bad_response",
+            status=resp.status_code,
+            stage=stage,
+        )
+
+    async def login(self) -> dict:
+        if not self._session_ready:
+            await self.init_session()
+        stage = "login"
+        payload = {"username": self.username, "password": self.password}
+        resp = await self._send("POST", "/login", stage=stage, data=payload)
         kind, data = await self._read_json(resp)
         if kind != "json":
+            if resp.status_code == 403:
+                raise XUIError(
+                    "ورود به پنل با 403 رد شد. اگر پنل 3x-ui نسخه 3.x است، معمولا یعنی توکن CSRF/سشن معتبر نشد؛ "
+                    "اتصال را دوباره تلاش کنید. اگر WAF دارید، IP سرور را در لیست مجاز بگذارید.",
+                    kind="auth",
+                    status=403,
+                    stage=stage,
+                )
             raise self._html_error(resp)
         if not data.get("success"):
             msg = str(data.get("msg") or "")
             raise XUIError(
                 f"ورود به پنل ناموفق بود: {msg or 'نام کاربری یا رمز اشتباه است'}. "
-                "اعتبارنامه پنل 3x-ui را در بخش «سرورها» بررسی کنید.",
+                "اعتبارنامه پنل 3x-ui را در بخش «سرورها» بررسی کنید. "
+                "توجه: اگر ورود دومرحله‌ای (2FA) روی کاربر پنل فعال است، برای اتصال بات آن را خاموش کنید یا از کاربر بدون 2FA استفاده کنید.",
                 kind="auth",
                 status=resp.status_code,
+                stage=stage,
             )
         self._logged_in = True
         return data
@@ -250,7 +356,12 @@ class XUIPanel:
             await self.login()
 
     async def _reauthenticate(self) -> None:
+        """نشست را از صفر می‌سازد: کوکی جدید + توکن CSRF جدید + لاگین."""
         self._logged_in = False
+        self._session_ready = False
+        self._csrf_token = None
+        # کوکی‌های منقضی را پاک کن تا سشن تازه ساخته شود
+        self._client.cookies.clear()
         await self.login()
 
     # ---------- core request ----------
@@ -261,6 +372,15 @@ class XUIPanel:
         resp = await self._send(method, path, **kwargs)
         kind, data = await self._read_json(resp)
 
+        # 403: در 3x-ui نسخه 3.x یعنی CSRF/سشن نامعتبر (میدل‌ور امنیتی)؛ در legacy یعنی نشست منقضی
+        if resp.status_code == 403 and reauthenticate:
+            await self._reauthenticate()
+            # عملیات هنوز اجرا نشده؛ تکرار امن است
+            return await self._request(method, path, reauthenticate=False, **kwargs)
+        if resp.status_code in (401,) and reauthenticate:
+            await self._reauthenticate()
+            return await self._request(method, path, reauthenticate=False, **kwargs)
+
         # پاسخ HTML: نشست منقضی شده و پنل به صفحه ورود هدایت کرده (با follow_redirects به HTML 200 می‌رسیم)
         if kind == "html" and reauthenticate:
             await self._reauthenticate()
@@ -270,17 +390,6 @@ class XUIPanel:
                 raise self._html_error(resp)
         elif kind in ("html", "invalid"):
             raise self._html_error(resp) if kind == "html" else self._bad_response_error(resp)
-
-        if resp.status_code in (401, 403):
-            if reauthenticate:
-                await self._reauthenticate()
-                # عملیات هنوز اجرا نشده؛ تکرار امن است
-                return await self._request(method, path, reauthenticate=False, **kwargs)
-            raise XUIError(
-                f"دسترسی به پنل رد شد (HTTP {resp.status_code}). اعتبارنامه یا دسترسی کاربر پنل را بررسی کنید.",
-                kind="auth",
-                status=resp.status_code,
-            )
 
         if kind == "invalid":
             raise self._bad_response_error(resp)
@@ -305,6 +414,14 @@ class XUIPanel:
         return obj
 
     async def add_client(self, inbound_id: int, client: dict) -> dict:
+        if self.api_flavor == "v3":
+            # 3x-ui v3.x: POST /panel/api/clients/add  {"client": {...}, "inboundIds": [...]}
+            body = _to_v3_client(client)
+            return await self._request(
+                "POST",
+                "/panel/api/clients/add",
+                json={"client": body, "inboundIds": [int(inbound_id)]},
+            )
         return await self._request(
             "POST",
             "/panel/inbound/addClient",
@@ -312,13 +429,28 @@ class XUIPanel:
         )
 
     async def update_client(self, inbound_id: int, client: dict) -> dict:
+        email = str(client.get("email") or "")
+        if self.api_flavor == "v3":
+            # 3x-ui v3.x: POST /panel/api/clients/update/{email}  بدنه = model.Client
+            if not email:
+                raise XUIError("برای ویرایش کلاینت در نسخه جدید پنل، ایمیل کلاینت لازم است", kind="generic")
+            return await self._request(
+                "POST",
+                f"/panel/api/clients/update/{email}",
+                json=_to_v3_client(client),
+            )
         return await self._request(
             "POST",
             f"/panel/inbound/updateClient/{client['id']}",
             json={"id": int(inbound_id), "settings": json.dumps({"clients": [client]})},
         )
 
-    async def delete_client(self, inbound_id: int, client_uuid: str) -> dict:
+    async def delete_client(self, inbound_id: int, client_uuid: str, email: str | None = None) -> dict:
+        if self.api_flavor == "v3":
+            # 3x-ui v3.x: POST /panel/api/clients/del/{email}
+            if not email:
+                raise XUIError("برای حذف کلاینت در نسخه جدید پنل، ایمیل کلاینت لازم است", kind="generic")
+            return await self._request("POST", f"/panel/api/clients/del/{email}")
         return await self._request(
             "POST",
             f"/panel/inbound/delClient/{client_uuid}",
@@ -326,14 +458,21 @@ class XUIPanel:
         )
 
     async def get_client_traffic(self, email: str) -> dict | None:
-        data = await self._request("GET", f"/panel/api/inbounds/getClientTraffics/{email}")
+        if self.api_flavor == "v3":
+            # 3x-ui v3.x: GET /panel/api/clients/traffic/{email}
+            data = await self._request("GET", f"/panel/api/clients/traffic/{email}")
+        else:
+            data = await self._request("GET", f"/panel/api/inbounds/getClientTraffics/{email}")
         return data.get("obj") or data.get("data")
 
     async def reset_traffic(self, inbound_id: int, email: str) -> dict:
-        """ریست ترافیک کلاینت؛ در برخی نسخه‌های 3x-ui مسیر بدون «s» است → fallback خودکار.
+        """ریست ترافیک کلاینت (idempotent — تلاش روی مسیر جایگزین امن است).
 
-        ریست ترافیک idempotent است (نتیجه نهایی همیشه صفر شدن مصرف است)، پس تلاش روی مسیر دوم امن است.
+        - v3.x: POST /panel/api/clients/resetTraffic/{email}
+        - legacy: POST /panel/inbounds/{id}/{email}/resetTraffic (در برخی نسخه‌ها بدون s → fallback)
         """
+        if self.api_flavor == "v3":
+            return await self._request("POST", f"/panel/api/clients/resetTraffic/{email}")
         primary = f"/panel/inbounds/{int(inbound_id)}/{email}/resetTraffic"
         alternate = f"/panel/inbound/{int(inbound_id)}/{email}/resetTraffic"
         candidates: list[str] = []
@@ -382,7 +521,7 @@ def make_client(
         "totalGB": int(total_bytes or 0),
         "expiryTime": int(expiry_ms),
         "enable": enable,
-        "tgId": str(tg_id or ""),
+        "tgId": int(tg_id) if tg_id else 0,
         "subId": sub_id or new_sub_id(),
         "reset": 0,
     }
@@ -390,6 +529,20 @@ def make_client(
     if protocol == "vless" and stream.get("security") == "reality":
         client["flow"] = "xtls-rprx-vision"
     return client
+
+
+def _to_v3_client(client: dict) -> dict:
+    """تبدیل کلاینت داخلی به شکل model.Client در 3x-ui v3.x (JSON مستقیم، tgId عددی)."""
+    body = dict(client)
+    tg = body.get("tgId")
+    if tg in ("", None):
+        body["tgId"] = 0
+    else:
+        try:
+            body["tgId"] = int(str(tg))
+        except (TypeError, ValueError):
+            body["tgId"] = 0
+    return body
 
 
 def endpoint_for(inbound: dict, server_host: str) -> tuple[str, int]:
