@@ -1,51 +1,13 @@
 {% extends "base.html" %}
+{% from "_macros.html" import page_header %}
 {% block title %}پیام همگانی{% endblock %}
 {% block content %}
-<h4 class="mb-4">📣 پیام همگانی</h4>
-<div class="card mb-4">
-  <div class="card-body">
-    <form method="post" action="/broadcast">
-      <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <textarea name="text" class="form-control mb-3" rows="6" placeholder="متن پیام (HTML پشتیبانی می‌شود: <b>متن</b>)" required></textarea>
-      <button class="btn btn-primary" {{ 'disabled' if bc.running }}>🚀 شروع ارسال</button>
-      <small class="text-muted ms-2">پیام با فاصله مناسب برای همه کاربران غیر بن‌شده ارسال می‌شود.</small>
-    </form>
-  </div>
-</div>
-
-<div class="card" id="statusCard" style="display:none;">
-  <div class="card-header">پیشرفت ارسال</div>
-  <div class="card-body">
-    <div class="progress mb-2" style="height: 24px;">
-      <div id="bar" class="progress-bar" style="width:0%">0%</div>
-    </div>
-    <div id="statusText" class="text-muted"></div>
-  </div>
-</div>
+{{ page_header('پیام همگانی', 'ارسال پیام به کاربران غیر مسدود با گزارش پیشرفت', 'megaphone') }}
+<div class="card mb-4"><div class="card-body"><form method="post" action="/broadcast"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="mb-3"><label for="broadcastText" class="form-label">متن پیام</label><textarea id="broadcastText" name="text" class="form-control" rows="7" placeholder="متن پیام (HTML پشتیبانی می‌شود: <b>متن</b>)" required></textarea><div class="form-text">پیام با فاصله مناسب برای همه کاربران غیر بن‌شده ارسال می‌شود.</div></div><button class="btn btn-primary" type="submit" {{ 'disabled' if bc.running }}><i class="ti ti-send" aria-hidden="true"></i>شروع ارسال</button></form></div></div>
+<div class="card" id="statusCard" hidden><div class="card-header"><i class="ti ti-progress ms-2" aria-hidden="true"></i>پیشرفت ارسال</div><div class="card-body"><div class="progress mb-3"><div id="bar" class="progress-bar" style="width:0%"></div></div><div id="statusText" class="text-muted" role="status"></div></div></div>
 {% endblock %}
-
-{% block scripts %}
-<script>
-const card = document.getElementById('statusCard');
-const bar = document.getElementById('bar');
-const txt = document.getElementById('statusText');
-let timer = null;
-function poll() {
-  fetch('/broadcast/status').then(r => r.json()).then(d => {
-    if (d.running || (d.total && d.sent + d.failed >= d.total && d.sent + d.failed > 0)) {
-      card.style.display = '';
-      const done = d.sent + d.failed;
-      const pct = d.total ? Math.round(done * 100 / d.total) : 0;
-      bar.style.width = pct + '%';
-      bar.textContent = pct + '%';
-      txt.textContent = d.running
-        ? `در حال ارسال… ارسال‌شده: ${d.sent} ناموفق: ${d.failed} از ${d.total || '—'}`
-        : `تمام شد ✅ موفق: ${d.sent} ناموفق: ${d.failed}`;
-      if (!d.running) { clearInterval(timer); setTimeout(() => location.reload(), 1500); }
-    }
-  });
-}
-poll();
-timer = setInterval(poll, 2000);
-</script>
-{% endblock %}
+{% block scripts %}<script>
+const card = document.getElementById('statusCard'); const bar = document.getElementById('bar'); const txt = document.getElementById('statusText'); let timer = null;
+async function poll() { try { const response = await fetch('/broadcast/status'); if (!response.ok) return; const d = await response.json(); const done = d.sent + d.failed; if (d.running || (d.total && done >= d.total && done > 0)) { card.hidden = false; const pct = d.total ? Math.round(done * 100 / d.total) : 0; bar.style.width = pct + '%'; bar.textContent = pct + '%'; txt.textContent = d.running ? `در حال ارسال… موفق: ${d.sent} ناموفق: ${d.failed} از ${d.total || '—'}` : `ارسال تمام شد؛ موفق: ${d.sent} ناموفق: ${d.failed}`; if (!d.running) { clearInterval(timer); setTimeout(() => location.reload(), 1500); } } } catch (error) { txt.textContent = 'ارتباط با وضعیت ارسال برقرار نشد.'; } }
+poll(); timer = setInterval(poll, 2000);
+</script>{% endblock %}

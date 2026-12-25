@@ -5,8 +5,8 @@ import asyncio
 import logging
 from datetime import timedelta
 
-from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
@@ -31,6 +31,7 @@ from app.models import (
     set_setting,
 )
 from app.services import payments as svc
+from app.services import welcome as welcome_service
 from app.services.payments import open_panel
 from app.services.xui import XUIError, XUIPanel  # XUIPanel برای روت‌های مستقیم پنل
 from app.web.auth import checked_form, ensure_csrf, is_logged_in, login_redirect
@@ -49,6 +50,11 @@ PROTECTED_PREFIXES = (
     "users",
     "orders",
     "payments",
+    "subscriptions",
+    "inbounds",
+    "wallet",
+    "gateways",
+    "reports",
     "broadcast",
     "settings",
 )
@@ -127,29 +133,31 @@ async def dashboard(request: Request):
     today = local_day_start_utc()
     week_ago = today - timedelta(days=6)
     month_ago = today - timedelta(days=29)
+    paid_statuses = ("paid", "delivered")
 
     async with get_session() as session:
         users_count = (await session.execute(select(func.count(User.id)))).scalar_one()
-        sold_statuses = ("paid", "delivered", "failed")
-
+        total_revenue = (
+            await session.execute(select(func.coalesce(func.sum(Order.amount), 0)).where(Order.status.in_(paid_statuses)))
+        ).scalar_one()
         rev_today = (
             await session.execute(
                 select(func.coalesce(func.sum(Order.amount), 0)).where(
-                    Order.status.in_(sold_statuses), Order.paid_at >= today
+                    Order.status.in_(paid_statuses), Order.paid_at >= today
                 )
             )
         ).scalar_one()
         rev_week = (
             await session.execute(
                 select(func.coalesce(func.sum(Order.amount), 0)).where(
-                    Order.status.in_(sold_statuses), Order.paid_at >= week_ago
+                    Order.status.in_(paid_statuses), Order.paid_at >= week_ago
                 )
             )
         ).scalar_one()
         rev_month = (
             await session.execute(
                 select(func.coalesce(func.sum(Order.amount), 0)).where(
-                    Order.status.in_(sold_statuses), Order.paid_at >= month_ago
+                    Order.status.in_(paid_statuses), Order.paid_at >= month_ago
                 )
             )
         ).scalar_one()
@@ -161,52 +169,62 @@ async def dashboard(request: Request):
                 select(func.count(Order.id)).where(Order.status == "delivered", Order.expires_at > now)
             )
         ).scalar_one()
-
+        expiring_subs = (
+            await session.execute(
+                select(func.count(Order.id)).where(
+                    Order.status == "delivered", Order.expires_at > now, Order.expires_at <= now + timedelta(days=7)
+                )
+            )
+        ).scalar_one()
+        successful_payments = (
+            await session.execute(select(func.count(Payment.id)).where(Payment.status == "paid"))
+        ).scalar_one()
+        failed_payments = (
+            await session.execute(select(func.count(Payment.id)).where(Payment.status.in_(("failed", "canceled", "expired"))))
+        ).scalar_one()
+        servers_count = (await session.execute(select(func.count(Server.id)))).scalar_one()
+        active_servers = (
+            await session.execute(select(func.count(Server.id)).where(Server.is_active == True))  # noqa: E712
+        ).scalar_one()
         recent = (
             await session.execute(
-                select(Order)
-                .options(selectinload(Order.user), selectinload(Order.plan))
-                .order_by(Order.created_at.desc())
-                .limit(8)
+                select(Order).options(selectinload(Order.user), selectinload(Order.plan)).order_by(Order.created_at.desc()).limit(6)
             )
         ).scalars().all()
+        payment_rows = (
+            await session.execute(
+                select(Payment, User).join(User, Payment.user_id == User.id).order_by(Payment.created_at.desc()).limit(6)
+            )
+        ).all()
+        recent_payments = [{"payment": payment, "user": user} for payment, user in payment_rows]
 
-        # نمودار ۱۴ روز اخیر
         chart_start = today - timedelta(days=13)
         rows = (
             await session.execute(
                 select(Order.paid_at, Order.amount).where(
-                    Order.status.in_(sold_statuses),
-                    Order.paid_at != None,  # noqa: E711
-                    Order.paid_at >= chart_start,
+                    Order.status.in_(paid_statuses), Order.paid_at != None, Order.paid_at >= chart_start  # noqa: E711
                 )
             )
         ).all()
         daily: dict[str, int] = {}
         for paid_at, amount in rows:
             from app.config import to_local
-
             key = to_local(paid_at).strftime("%Y-%m-%d")
             daily[key] = daily.get(key, 0) + int(amount)
         from app.config import TZ
-
         from datetime import timezone
-
         now_local = now.replace(tzinfo=timezone.utc).astimezone(TZ)
         labels = [(now_local - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(13, -1, -1)]
-        values = [daily.get(l, 0) for l in labels]
+        values = [daily.get(label, 0) for label in labels]
 
     ctx = {
-        "page": "dashboard",
-        "users_count": users_count,
-        "rev_today": rev_today,
-        "rev_week": rev_week,
-        "rev_month": rev_month,
-        "pending_orders": pending_orders,
-        "active_subs": active_subs,
-        "recent": recent,
-        "chart_labels": labels,
-        "chart_values": values,
+        "page": "dashboard", "users_count": users_count, "total_revenue": total_revenue,
+        "rev_today": rev_today, "rev_week": rev_week, "rev_month": rev_month,
+        "pending_orders": pending_orders, "active_subs": active_subs, "expiring_subs": expiring_subs,
+        "successful_payments": successful_payments, "failed_payments": failed_payments,
+        "servers_count": servers_count, "active_servers": active_servers,
+        "recent": recent, "recent_payments": recent_payments,
+        "chart_labels": labels, "chart_values": values, "has_chart_data": any(values),
     }
     return await render(request, "dashboard.html", **ctx)
 
@@ -586,8 +604,8 @@ async def order_resend(request: Request, order_id: int):
                 select(Order).where(Order.id == order_id).options(selectinload(Order.plan))
             )
         ).scalar_one_or_none()
-        if order is None or order.status != "delivered":
-            flash(request, "سفارش فعال نیست", "danger")
+        if order is None or order.status not in ("delivered", "delivered_disabled", "disabled"):
+            flash(request, "برای این سفارش کانفیگ فعالی وجود ندارد", "danger")
             return RedirectResponse(f"/orders/{order_id}", status_code=303)
         try:
             result = await svc.order_configs_live(session, order)
@@ -610,6 +628,9 @@ async def order_reset_traffic(request: Request, order_id: int):
         if order is None:
             flash(request, "سفارش یافت نشد", "danger")
             return RedirectResponse("/orders", status_code=303)
+        if order.status not in ("delivered", "delivered_disabled", "disabled"):
+            flash(request, "ترافیک فقط برای اشتراک فعال یا غیرفعال قابل صفر کردن است", "danger")
+            return RedirectResponse(f"/orders/{order_id}", status_code=303)
         try:
             await svc.admin_reset_traffic(session, order)
             flash(request, "ترافیک کاربر صفر شد")
@@ -626,7 +647,10 @@ async def order_toggle(request: Request, order_id: int):
         if order is None:
             flash(request, "سفارش یافت نشد", "danger")
             return RedirectResponse("/orders", status_code=303)
-        enable = order.status == "disabled"
+        if order.status not in ("delivered", "delivered_disabled", "disabled"):
+            flash(request, "وضعیت این سفارش برای فعال/غیرفعال کردن معتبر نیست", "danger")
+            return RedirectResponse(f"/orders/{order_id}", status_code=303)
+        enable = order.status in ("disabled", "delivered_disabled")
         try:
             await svc.admin_toggle_client(session, order, enable=enable)
             order.status = "delivered" if enable else "delivered_disabled"
@@ -645,13 +669,16 @@ async def order_cancel(request: Request, order_id: int):
         if order is None:
             flash(request, "سفارش یافت نشد", "danger")
             return RedirectResponse("/orders", status_code=303)
+        deleted = True
         try:
             await svc.admin_delete_client(session, order)
         except XUIError as e:
-            flash(request, f"خطا در حذف از پنل: {e}", "warning")
+            deleted = False
+            flash(request, f"سفارش محلی لغو شد اما حذف کلاینت از پنل ناموفق بود: {e}", "warning")
         order.status = "canceled"
         await session.commit()
-    flash(request, "سفارش لغو و کلاینت از پنل حذف شد")
+    if deleted:
+        flash(request, "سفارش لغو و کلاینت از پنل حذف شد")
     return RedirectResponse(f"/orders/{order_id}", status_code=303)
 
 
@@ -730,9 +757,97 @@ async def broadcast_status(request: Request):
     return JSONResponse(_broadcast_state)
 
 
+# ==================== صفحات عملیاتی ====================
+
+@router.get("/subscriptions", response_class=HTMLResponse)
+async def subscriptions_page(request: Request, soon: str = ""):
+    now = now_utc()
+    async with get_session() as session:
+        stmt = (
+            select(Order)
+            .where(Order.status == "delivered", Order.expires_at > now)
+            .options(selectinload(Order.user), selectinload(Order.plan))
+            .order_by(Order.expires_at.asc())
+            .limit(300)
+        )
+        if soon == "1":
+            stmt = stmt.where(Order.expires_at <= now + timedelta(days=7))
+        orders = (await session.execute(stmt)).scalars().all()
+    return await render(request, "subscriptions.html", page="subscriptions", orders=orders, soon=soon)
+
+
+@router.get("/inbounds", response_class=HTMLResponse)
+async def inbounds_page(request: Request):
+    async with get_session() as session:
+        plans = (
+            await session.execute(
+                select(Plan).join(Server, Plan.server_id == Server.id).options(selectinload(Plan.server)).order_by(Server.name, Plan.id)
+            )
+        ).scalars().all()
+    return await render(request, "inbounds.html", page="servers", plans=plans)
+
+
+@router.get("/wallet", response_class=HTMLResponse)
+async def wallet_page(request: Request):
+    async with get_session() as session:
+        users = (await session.execute(select(User).order_by(User.balance.desc(), User.id).limit(300))).scalars().all()
+        total_balance = (await session.execute(select(func.coalesce(func.sum(User.balance), 0)))).scalar_one()
+        topup_total = (
+            await session.execute(select(func.coalesce(func.sum(Payment.amount), 0)).where(Payment.type == "topup", Payment.status == "paid"))
+        ).scalar_one()
+    return await render(request, "wallet.html", page="payments", users=users, total_balance=total_balance, topup_total=topup_total)
+
+
+@router.get("/gateways", response_class=HTMLResponse)
+async def gateways_page(request: Request):
+    async with get_session() as session:
+        merchant = await get_setting(session, "zibal_merchant", "zibal")
+        test_mode = await get_setting(session, "zibal_test_mode", "1")
+        successful = (await session.execute(select(func.count(Payment.id)).where(Payment.status == "paid"))).scalar_one()
+        failed = (await session.execute(select(func.count(Payment.id)).where(Payment.status.in_(("failed", "canceled", "expired"))))).scalar_one()
+        pending = (await session.execute(select(func.count(Payment.id)).where(Payment.status == "pending"))).scalar_one()
+        revenue = (
+            await session.execute(select(func.coalesce(func.sum(Payment.amount), 0)).where(Payment.status == "paid"))
+        ).scalar_one()
+    return await render(
+        request, "gateways.html", page="gateways", merchant=merchant, test_mode=test_mode,
+        successful=successful, failed=failed, pending=pending, revenue=revenue,
+    )
+
+
+@router.get("/reports", response_class=HTMLResponse)
+async def reports_page(request: Request):
+    now = now_utc()
+    start = now - timedelta(days=29)
+    async with get_session() as session:
+        rows = (
+            await session.execute(
+                select(Order.paid_at, Order.amount).where(
+                    Order.status.in_(("paid", "delivered")), Order.paid_at != None, Order.paid_at >= start  # noqa: E711
+                )
+            )
+        ).all()
+        status_rows = (await session.execute(select(Order.status, func.count(Order.id)).group_by(Order.status))).all()
+        payment_status_rows = (await session.execute(select(Payment.status, func.count(Payment.id)).group_by(Payment.status))).all()
+        daily: dict[str, int] = {}
+        from app.config import to_local
+        for paid_at, amount in rows:
+            key = to_local(paid_at).strftime("%Y-%m-%d")
+            daily[key] = daily.get(key, 0) + int(amount)
+        local_now = to_local(now)
+        labels = [(local_now - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(29, -1, -1)]
+        values = [daily.get(label, 0) for label in labels]
+        status_counts = dict(status_rows)
+        payment_counts = dict(payment_status_rows)
+    return await render(
+        request, "reports.html", page="reports", labels=labels, values=values,
+        has_chart_data=any(values), status_counts=status_counts, payment_counts=payment_counts,
+    )
+
+
 # ==================== تنظیمات ====================
 
-SETTING_KEYS = list(DEFAULT_SETTINGS.keys())
+SETTING_KEYS = [key for key in DEFAULT_SETTINGS if not key.startswith("welcome_image_")]
 
 
 @router.get("/settings", response_class=HTMLResponse)
@@ -746,6 +861,25 @@ async def settings_page(request: Request):
 @router.post("/settings")
 async def settings_submit(request: Request):
     form = await checked_form(request)
+    if "shop_name" in form:
+        shop_name = str(form.get("shop_name", "")).strip()
+        if not shop_name or len(shop_name) > 100:
+            flash(request, "نام فروشگاه باید بین ۱ تا ۱۰۰ کاراکتر باشد", "danger")
+            return RedirectResponse("/settings", status_code=303)
+    if "welcome_message" in form and len(str(form.get("welcome_message", ""))) > 700:
+        flash(request, "پیام خوش‌آمدگویی نباید بیشتر از ۷۰۰ کاراکتر باشد", "danger")
+        return RedirectResponse("/settings", status_code=303)
+    for key, minimum, maximum in (("referral_percent", 0, 100), ("min_topup", 1000, None)):
+        if key not in form:
+            continue
+        try:
+            value = int(str(form.get(key, "")).strip())
+        except (TypeError, ValueError):
+            flash(request, "مقادیر عددی تنظیمات معتبر نیستند", "danger")
+            return RedirectResponse("/settings", status_code=303)
+        if value < minimum or (maximum is not None and value > maximum):
+            flash(request, "محدوده یکی از مقادیر عددی تنظیمات معتبر نیست", "danger")
+            return RedirectResponse("/settings", status_code=303)
     async with get_session() as session:
         for key in SETTING_KEYS:
             if key == "zibal_test_mode":
@@ -760,48 +894,164 @@ async def settings_submit(request: Request):
     return RedirectResponse("/settings", status_code=303)
 
 
+# ==================== ظاهر و خوش‌آمدگویی ربات ====================
+
+@router.get("/settings/bot-appearance", response_class=HTMLResponse)
+async def bot_appearance_page(request: Request):
+    async with get_session() as session:
+        appearance = await welcome_service.appearance_settings(session)
+        shop = await get_setting(session, "shop_name", texts.DEFAULT_SHOP)
+    return await render(
+        request, "bot_appearance.html", page="settings", appearance=appearance, shop=shop,
+        welcome_text=texts.welcome(shop, appearance["message"]),
+        welcome_preview=texts.welcome_plain(shop, appearance["message"]),
+        menu=[button for row in texts.MAIN_MENU for button in row],
+    )
+
+
+@router.get("/settings/bot-appearance/preview", response_class=HTMLResponse)
+async def bot_appearance_preview(request: Request):
+    async with get_session() as session:
+        appearance = await welcome_service.appearance_settings(session)
+        shop = await get_setting(session, "shop_name", texts.DEFAULT_SHOP)
+    return await render(
+        request, "bot_appearance_preview.html", page="settings", appearance=appearance, shop=shop,
+        welcome_text=texts.welcome(shop, appearance["message"]),
+        welcome_preview=texts.welcome_plain(shop, appearance["message"]),
+        menu=[button for row in texts.MAIN_MENU for button in row],
+    )
+
+
+@router.post("/settings/bot-appearance")
+async def bot_appearance_submit(request: Request):
+    form = await checked_form(request)
+    message = str(form.get("welcome_message", "")).strip()
+    if len(message) > 700:
+        flash(request, "پیام خوش‌آمدگویی نباید بیشتر از ۷۰۰ کاراکتر باشد", "danger")
+        return RedirectResponse("/settings/bot-appearance", status_code=303)
+    async with get_session() as session:
+        await set_setting(session, "welcome_message", message)
+        await set_setting(session, "welcome_image_enabled", "1" if form.get("welcome_image_enabled") == "on" else "0")
+        await session.commit()
+    flash(request, "تنظیمات ظاهر ربات ذخیره شد")
+    return RedirectResponse("/settings/bot-appearance", status_code=303)
+
+
+@router.post("/settings/bot-appearance/image")
+async def bot_appearance_upload(request: Request):
+    form = await checked_form(request)
+    upload = form.get("image")
+    if upload is None or not hasattr(upload, "read"):
+        flash(request, "لطفا یک فایل تصویر انتخاب کنید", "danger")
+        return RedirectResponse("/settings/bot-appearance", status_code=303)
+    try:
+        data = await upload.read(welcome_service.MAX_IMAGE_BYTES + 1)
+        if len(data) > welcome_service.MAX_IMAGE_BYTES:
+            raise ValueError("حجم تصویر بیشتر از ۵ مگابایت است")
+        async with get_session() as session:
+            await welcome_service.save_welcome_image(session, data)
+    except ValueError as exc:
+        flash(request, str(exc), "danger")
+    except Exception:
+        log.exception("welcome image upload failed")
+        flash(request, "ذخیره تصویر ناموفق بود؛ فایل و مسیر storage را بررسی کنید", "danger")
+    finally:
+        try:
+            await upload.close()
+        except Exception:
+            pass
+    return RedirectResponse("/settings/bot-appearance", status_code=303)
+
+
+@router.get("/settings/bot-appearance/image/view")
+async def bot_appearance_image(request: Request):
+    async with get_session() as session:
+        image_path = await get_setting(session, "welcome_image_path", "")
+    asset = welcome_service.read_welcome_image(image_path)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="تصویر یافت نشد")
+    data, media_type = asset
+    return Response(content=data, media_type=media_type, headers={"Cache-Control": "private, max-age=300"})
+
+
+@router.post("/settings/bot-appearance/image/remove")
+async def bot_appearance_remove(request: Request):
+    await checked_form(request)
+    async with get_session() as session:
+        await welcome_service.remove_welcome_image(session)
+    flash(request, "تصویر خوش‌آمدگویی حذف شد")
+    return RedirectResponse("/settings/bot-appearance", status_code=303)
+
+
+@router.post("/settings/bot-appearance/restore")
+async def bot_appearance_restore(request: Request):
+    await checked_form(request)
+    async with get_session() as session:
+        await welcome_service.restore_defaults(session)
+    flash(request, "تنظیمات پیش‌فرض بازگردانی شد")
+    return RedirectResponse("/settings/bot-appearance", status_code=303)
+
+
 # ==================== کال‌بک زیبال (عمومی) ====================
 
 @router.get("/payment/callback", response_class=HTMLResponse)
 async def zibal_callback(request: Request):
-    from urllib.parse import parse_qs, urlparse
-
-    qs = parse_qs(urlparse(str(request.url)).query)
-    track_id_raw = (qs.get("trackId") or [""])[0]
+    """Callback تنها یک سیگنال است؛ اعتبارسنجی همیشه با verify/inquiry انجام می‌شود."""
+    qs = request.query_params
+    track_id_raw = qs.get("trackId", "")
     ok = False
     message = ""
     plan_name = None
     bot_username = ""
     try:
-        if not track_id_raw.isdigit():
+        if not track_id_raw.isdigit() or int(track_id_raw) <= 0:
             message = "پارامترهای کال‌بک نامعتبر است"
         else:
+            track_id = int(track_id_raw)
             async with get_session() as session:
                 bot_username = await get_setting(session, "bot_username", "")
-                result = await svc.verify_payment(session, int(track_id_raw))
+                payment = (
+                    await session.execute(select(Payment).where(Payment.track_id == track_id))
+                ).scalar_one_or_none()
+                callback_order = qs.get("orderId")
+                if payment is not None and callback_order:
+                    expected = f"topup-{payment.id}" if payment.type == "topup" else str(payment.order_id)
+                    if callback_order != expected:
+                        message = "شناسه سفارش کال‌بک با پرداخت محلی مطابقت ندارد"
+                        return await render(request, "callback_result.html", ok=False, message=message, bot_username=bot_username)
+
+                # success/status کال‌بک قابل جعل هستند؛ حتی برای failed هم verify authoritative لازم است.
+                result = await svc.verify_payment(session, track_id)
                 if not result["ok"]:
                     message = result.get("message") or "پرداخت تایید نشد"
                 else:
                     payment = result["payment"]
-                    if result.get("already"):
-                        message = texts.PAYMENT_ALREADY
-                    elif payment.type == "topup":
-                        ok = True
-                        message = f"کیف پول شما به مبلغ {payment.amount:,} تومان شارژ شد ✅"
-                    else:
-                        err = await svc.fulfill_paid_payment(session, payment)
-                        if err:
-                            message = "پرداخت انجام شد اما فعال‌سازی اشتراک با خطا مواجه شد؛ پشتیبانی رسیدگی می‌کند ⚠️"
+                    if payment.type == "topup":
+                        if result.get("already"):
+                            message = texts.PAYMENT_ALREADY
                         else:
+                            await svc.fulfill_paid_payment(session, payment)
                             ok = True
-                            order = await session.get(Order, payment.order_id) if payment.order_id else None
-                            if order is not None:
-                                plan = await session.get(Plan, order.plan_id)
-                                plan_name = plan.name if plan else None
-                            message = texts.payment_successful(plan_name)
-    except Exception as e:
+                            message = f"کیف پول شما به مبلغ {payment.amount:,} تومان شارژ شد ✅"
+                    else:
+                        order = await session.get(Order, payment.order_id) if payment.order_id else None
+                        if result.get("already") and order is not None and order.status in (
+                            "delivered", "delivered_disabled", "disabled"
+                        ):
+                            message = texts.PAYMENT_ALREADY
+                        else:
+                            err = await svc.fulfill_paid_payment(session, payment)
+                            if err:
+                                message = "پرداخت انجام شد اما فعال‌سازی اشتراک با خطا مواجه شد؛ پشتیبانی رسیدگی می‌کند ⚠️"
+                            else:
+                                ok = True
+                                if order is not None:
+                                    plan = await session.get(Plan, order.plan_id)
+                                    plan_name = plan.name if plan else None
+                                message = texts.payment_successful(plan_name)
+    except Exception:
         log.exception("callback error")
-        message = f"خطا در پردازش پرداخت: {e}"
+        message = "خطا در پردازش پرداخت؛ لطفا بعدا وضعیت تراکنش را بررسی کنید"
 
     return await render(
         request,

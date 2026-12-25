@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_header, empty_state %}
+{% block title %}کیف پول{% endblock %}
+{% block content %}
+{{ page_header('مدیریت کیف پول', 'موجودی کاربران و مجموع شارژهای موفق از دیتابیس', 'wallet', '<a href="/users" class="btn btn-outline-primary"><i class="ti ti-users" aria-hidden="true"></i>مدیریت کاربران</a>') }}
+<div class="stats-grid"><div class="card stat-card"><div class="card-body"><div class="stat-label">موجودی کل کاربران</div><div class="stat-value">{{ total_balance | money }}</div></div></div><div class="card stat-card stat-success"><div class="card-body"><div class="stat-label">مجموع شارژ موفق</div><div class="stat-value">{{ topup_total | money }}</div></div></div></div>
+<div class="card">{% if users %}<div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr><th>کاربر</th><th>آی‌دی</th><th>موجودی</th><th>وضعیت</th><th></th></tr></thead><tbody>{% for u in users %}<tr><td>{{ u.full_name }}{% if u.username %}<small class="d-block text-muted" dir="ltr">@{{ u.username }}</small>{% endif %}</td><td dir="ltr">{{ u.id }}</td><td>{{ u.balance | money }}</td><td>{{ 'مسدود' if u.is_banned else 'فعال' }}</td><td><a class="btn btn-sm btn-outline-primary" href="/users/{{ u.id }}">مدیریت</a></td></tr>{% endfor %}</tbody></table></div>{% else %}{{ empty_state('wallet', 'کاربری برای نمایش کیف پول نیست', 'کاربران ربات پس از ثبت اینجا نمایش داده می‌شوند.') }}{% endif %}</div>
+{% endblock %}

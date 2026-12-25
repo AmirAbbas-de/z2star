@@ -1,0 +1,17 @@
+{% macro icon(name, label='') -%}
+<i class="ti ti-{{ name }}" aria-hidden="true"></i>{% if label %}<span class="visually-hidden">{{ label }}</span>{% endif %}
+{%- endmacro %}
+
+{% macro page_header(title, subtitle='', icon_name='layout-dashboard', action='') -%}
+<div class="page-header"><div class="page-title-wrap"><span class="page-icon"><i class="ti ti-{{ icon_name }}" aria-hidden="true"></i></span><div><h1>{{ title }}</h1>{% if subtitle %}<p>{{ subtitle }}</p>{% endif %}</div></div>{% if action %}<div class="page-action">{{ action }}</div>{% endif %}</div>
+{%- endmacro %}
+
+{% macro status_badge(status) -%}
+{% set labels = {'pending':'در انتظار', 'paid':'پرداخت شده', 'delivered':'فعال', 'disabled':'غیرفعال', 'delivered_disabled':'غیرفعال', 'failed':'خطا', 'canceled':'لغو', 'expired':'منقضی'} %}
+{% set icons = {'pending':'clock', 'paid':'circle-check', 'delivered':'circle-check', 'disabled':'circle-x', 'delivered_disabled':'circle-x', 'failed':'alert-triangle', 'canceled':'ban', 'expired':'clock-off'} %}
+<span class="status-badge status-{{ status }}"><i class="ti ti-{{ icons.get(status, 'circle') }}" aria-hidden="true"></i>{{ labels.get(status, status) }}</span>
+{%- endmacro %}
+
+{% macro empty_state(icon_name='inbox', title='موردی یافت نشد', text='داده‌ای برای نمایش وجود ندارد.') -%}
+<div class="empty-state"><span class="empty-icon"><i class="ti ti-{{ icon_name }}" aria-hidden="true"></i></span><h2>{{ title }}</h2><p>{{ text }}</p></div>
+{%- endmacro %}

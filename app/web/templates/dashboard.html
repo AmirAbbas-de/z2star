@@ -1,109 +1,54 @@
 {% extends "base.html" %}
+{% from "_macros.html" import icon, page_header, status_badge, empty_state %}
 {% block title %}داشبورد{% endblock %}
 {% block content %}
-<h4 class="mb-4">📊 داشبورد</h4>
+{{ page_header('داشبورد عملیاتی', 'نمای لحظه‌ای از کاربران، فروش و وضعیت سرورها', 'layout-dashboard') }}
+<div class="stats-grid">
+  <div class="card stat-card"><div class="card-body"><div class="stat-top"><span class="stat-label">کل کاربران</span><span class="stat-icon"><i class="ti ti-users" aria-hidden="true"></i></span></div><div class="stat-value">{{ users_count }}</div><div class="stat-foot">کاربر ثبت‌شده در ربات</div></div></div>
+  <div class="card stat-card stat-success"><div class="card-body"><div class="stat-top"><span class="stat-label">اشتراک‌های فعال</span><span class="stat-icon"><i class="ti ti-circle-check" aria-hidden="true"></i></span></div><div class="stat-value">{{ active_subs }}</div><div class="stat-foot">تا این لحظه معتبر</div></div></div>
+  <div class="card stat-card stat-warning"><div class="card-body"><div class="stat-top"><span class="stat-label">منقضی‌شونده (۷ روز)</span><span class="stat-icon"><i class="ti ti-clock" aria-hidden="true"></i></span></div><div class="stat-value">{{ expiring_subs }}</div><div class="stat-foot">نیازمند توجه و تمدید</div></div></div>
+  <div class="card stat-card"><div class="card-body"><div class="stat-top"><span class="stat-label">کل درآمد</span><span class="stat-icon"><i class="ti ti-wallet" aria-hidden="true"></i></span></div><div class="stat-value">{{ total_revenue | money }}</div><div class="stat-foot">پرداخت‌های موفق و تحویل‌شده</div></div></div>
+  <div class="card stat-card stat-success"><div class="card-body"><div class="stat-top"><span class="stat-label">پرداخت موفق</span><span class="stat-icon"><i class="ti ti-circle-check" aria-hidden="true"></i></span></div><div class="stat-value">{{ successful_payments }}</div><div class="stat-foot">تراکنش تاییدشده</div></div></div>
+  <div class="card stat-card stat-danger"><div class="card-body"><div class="stat-top"><span class="stat-label">پرداخت ناموفق</span><span class="stat-icon"><i class="ti ti-alert-triangle" aria-hidden="true"></i></span></div><div class="stat-value">{{ failed_payments }}</div><div class="stat-foot">ناموفق، لغو یا منقضی</div></div></div>
+  <div class="card stat-card"><div class="card-body"><div class="stat-top"><span class="stat-label">سرورهای فعال</span><span class="stat-icon"><i class="ti ti-server" aria-hidden="true"></i></span></div><div class="stat-value">{{ active_servers }} / {{ servers_count }}</div><div class="stat-foot">وضعیت ثبت‌شده در تنظیمات</div></div></div>
+  <div class="card stat-card stat-warning"><div class="card-body"><div class="stat-top"><span class="stat-label">در انتظار پرداخت</span><span class="stat-icon"><i class="ti ti-hourglass" aria-hidden="true"></i></span></div><div class="stat-value">{{ pending_orders }}</div><div class="stat-foot">سفارش باز</div></div></div>
+</div>
 
 <div class="row g-3 mb-4">
-  <div class="col-md-3 col-6">
-    <div class="card stat-card">
-      <div class="card-body">
-        <div class="stat-label">فروش امروز</div>
-        <div class="stat-value">{{ rev_today | money }}</div>
-      </div>
-    </div>
-  </div>
-  <div class="col-md-3 col-6">
-    <div class="card stat-card">
-      <div class="card-body">
-        <div class="stat-label">فروش ۷ روز</div>
-        <div class="stat-value">{{ rev_week | money }}</div>
-      </div>
-    </div>
-  </div>
-  <div class="col-md-3 col-6">
-    <div class="card stat-card">
-      <div class="card-body">
-        <div class="stat-label">فروش ۳۰ روز</div>
-        <div class="stat-value">{{ rev_month | money }}</div>
-      </div>
-    </div>
-  </div>
-  <div class="col-md-3 col-6">
-    <div class="card stat-card">
-      <div class="card-body">
-        <div class="stat-label">کاربران ربات</div>
-        <div class="stat-value">{{ users_count }}</div>
-      </div>
-    </div>
-  </div>
-  <div class="col-md-3 col-6">
-    <div class="card stat-card">
-      <div class="card-body">
-        <div class="stat-label">اشتراک‌های فعال</div>
-        <div class="stat-value">{{ active_subs }}</div>
-      </div>
-    </div>
-  </div>
-  <div class="col-md-3 col-6">
-    <div class="card stat-card">
-      <div class="card-body">
-        <div class="stat-label">سفارش در انتظار پرداخت</div>
-        <div class="stat-value">{{ pending_orders }}</div>
-      </div>
-    </div>
-  </div>
+  <div class="col-md-4"><div class="card h-100"><div class="card-body"><div class="stat-label">فروش امروز</div><div class="stat-value fs-5">{{ rev_today | money }}</div></div></div></div>
+  <div class="col-md-4"><div class="card h-100"><div class="card-body"><div class="stat-label">فروش ۷ روز اخیر</div><div class="stat-value fs-5">{{ rev_week | money }}</div></div></div></div>
+  <div class="col-md-4"><div class="card h-100"><div class="card-body"><div class="stat-label">فروش ۳۰ روز اخیر</div><div class="stat-value fs-5">{{ rev_month | money }}</div></div></div></div>
 </div>
 
-<div class="card mb-4">
+<div class="card chart-card">
+  <div class="card-header"><span><i class="ti ti-chart-line ms-2" aria-hidden="true"></i>فروش ۱۴ روز اخیر</span><span class="chart-legend"><span class="chart-legend-dot"></span>مبلغ به تومان</span></div>
   <div class="card-body">
-    <h6 class="card-title mb-3">فروش ۱۴ روز اخیر (تومان)</h6>
-    <canvas id="salesChart" height="90"></canvas>
+    {% if has_chart_data %}<div class="chart-wrap"><canvas id="salesChart" aria-label="نمودار فروش ۱۴ روز اخیر" role="img"></canvas></div>{% else %}{{ empty_state('chart-line', 'داده‌ای برای نمودار نیست', 'پس از اولین پرداخت موفق، نمودار فروش اینجا نمایش داده می‌شود.') }}{% endif %}
   </div>
 </div>
 
-<div class="card">
-  <div class="card-header">آخرین سفارش‌ها</div>
-  <div class="table-responsive">
-    <table class="table table-hover align-middle mb-0">
-      <thead>
-        <tr><th>#</th><th>کاربر</th><th>پلن</th><th>مبلغ</th><th>وضعیت</th><th>زمان</th><th></th></tr>
-      </thead>
-      <tbody>
-        {% for o in recent %}
-        <tr>
-          <td>{{ o.id }}</td>
-          <td>{{ o.user.first_name or '' }} {% if o.user.username %}<span class="text-muted">@{{ o.user.username }}</span>{% endif %}</td>
-          <td>{{ o.plan.name if o.plan else '—' }}</td>
-          <td>{{ o.amount | money }}</td>
-          <td>{{ {'pending':'⏳ در انتظار','paid':'✅ پرداخت شده','delivered':'🟢 فعال','disabled':'⛔️ غیرفعال','failed':'⚠️ خطا','canceled':'🚫 لغو'}.get(o.status, o.status) }}</td>
-          <td class="text-muted">{{ o.created_at | fdate }}</td>
-          <td><a class="btn btn-sm btn-outline-primary" href="/orders/{{ o.id }}">جزئیات</a></td>
-        </tr>
-        {% endfor %}
-        {% if not recent %}<tr><td colspan="7" class="text-center text-muted py-4">هنوز سفارشی ثبت نشده است</td></tr>{% endif %}
-      </tbody>
-    </table>
+<div class="row g-4">
+  <div class="col-xl-5">
+    <div class="card h-100"><div class="card-header"><span><i class="ti ti-receipt ms-2" aria-hidden="true"></i>تراکنش‌های اخیر</span><a href="/payments" class="btn btn-sm btn-outline-primary">همه تراکنش‌ها</a></div>
+      <div class="recent-list">
+      {% for item in recent_payments %}{% set p = item.payment %}<div class="recent-item"><span class="recent-icon"><i class="ti ti-credit-card" aria-hidden="true"></i></span><div class="recent-main"><strong>{{ item.user.full_name }}</strong><small>#{{ p.id }} · {{ p.created_at | fdate }}</small></div><div class="text-end"><div class="recent-amount">{{ p.amount | money }}</div>{{ status_badge(p.status) }}</div></div>{% else %}{{ empty_state('receipt', 'تراکنشی ثبت نشده است', 'تراکنش‌های جدید در این بخش نمایش داده می‌شوند.') }}{% endfor %}
+      </div>
+    </div>
+  </div>
+  <div class="col-xl-7">
+    <div class="card h-100"><div class="card-header"><span><i class="ti ti-package ms-2" aria-hidden="true"></i>آخرین سفارش‌ها</span><a href="/orders" class="btn btn-sm btn-outline-primary">مدیریت سفارش‌ها</a></div>
+      <div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr><th>#</th><th>کاربر</th><th>پلن</th><th>مبلغ</th><th>وضعیت</th><th></th></tr></thead><tbody>
+      {% for o in recent %}<tr><td>{{ o.id }}</td><td>{{ o.user.full_name }}</td><td>{{ o.plan.name if o.plan else '—' }}</td><td>{{ o.amount | money }}</td><td>{{ status_badge(o.status) }}</td><td><a class="btn btn-sm btn-outline-primary" href="/orders/{{ o.id }}">جزئیات</a></td></tr>{% else %}<tr><td colspan="6">{{ empty_state('package', 'سفارشی وجود ندارد', 'اولین سفارش پس از ثبت در اینجا نمایش داده می‌شود.') }}</td></tr>{% endfor %}
+      </tbody></table></div>
+    </div>
   </div>
 </div>
 {% endblock %}
-
 {% block scripts %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<script>
-new Chart(document.getElementById('salesChart'), {
-  type: 'line',
-  data: {
-    labels: {{ chart_labels | tojson }},
-    datasets: [{
-      label: 'فروش روزانه (تومان)',
-      data: {{ chart_values | tojson }},
-      borderColor: '#0d6efd',
-      backgroundColor: 'rgba(13,110,253,.12)',
-      fill: true,
-      tension: .35
-    }]
-  },
-  options: { plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true } } }
-});
-</script>
+{% if has_chart_data %}<script src="/static/vendor/chartjs/chart.umd.js"></script><script>
+const chartElement = document.getElementById('salesChart');
+if (chartElement && window.Chart) {
+  new Chart(chartElement, {type: 'line', data: {labels: {{ chart_labels | tojson }}, datasets: [{label: 'فروش روزانه (تومان)', data: {{ chart_values | tojson }}, borderColor: '#2563EB', backgroundColor: 'rgba(37,99,235,.10)', fill: true, tension: .35, pointRadius: 3}]}, options: {responsive: true, maintainAspectRatio: false, plugins: {legend: {display: false}}, scales: {y: {beginAtZero: true, ticks: {precision: 0}}, x: {grid: {display: false}}}}});
+}
+</script>{% endif %}
 {% endblock %}

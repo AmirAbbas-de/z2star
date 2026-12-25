@@ -34,16 +34,18 @@ async def run_bot() -> None:
 
     dp = Dispatcher(storage=MemoryStorage())
 
-    from app.bot.middlewares import UserContextMiddleware
+    from app.bot.middlewares import CallbackProcessingMiddleware, UserContextMiddleware
 
     dp.message.outer_middleware(UserContextMiddleware())
     dp.callback_query.outer_middleware(UserContextMiddleware())
+    dp.callback_query.outer_middleware(CallbackProcessingMiddleware())
 
     from app.bot.handlers.admin import router as admin_router
     from app.bot.handlers.user import router as user_router
 
-    dp.include_router(admin_router)
+    # روتر کاربر اول؛ روتر ادمین فقط برای command/filterهای صریح خود مطابقت می‌دهد.
     dp.include_router(user_router)
+    dp.include_router(admin_router)
 
     # ثبت نام کاربری بات و کامیندها
     try:

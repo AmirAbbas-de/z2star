@@ -138,6 +138,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "zibal_test_mode": "1",
     "min_topup": "50000",
     "bot_username": "",
+    "welcome_image_enabled": "0",
+    "welcome_image_path": "",
+    "welcome_image_file_id": "",
 }
 
 

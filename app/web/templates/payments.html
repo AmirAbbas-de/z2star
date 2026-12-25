@@ -1,38 +1,10 @@
 {% extends "base.html" %}
-{% block title %}پرداخت‌ها{% endblock %}
+{% from "_macros.html" import page_header, status_badge, empty_state %}
+{% block title %}تراکنش‌ها{% endblock %}
 {% block content %}
-<h4 class="mb-4">💳 پرداخت‌ها</h4>
-<div class="mb-3 d-flex gap-2 flex-wrap">
-  <span class="text-muted align-self-center">وضعیت:</span>
-  {% for s, label in [('', 'همه'), ('pending', 'در انتظار'), ('paid', 'موفق'), ('canceled', 'لغو')] %}
-  <a class="btn btn-sm {{ 'btn-primary' if status == s else 'btn-outline-secondary' }}" href="/payments?ptype={{ ptype }}{% if s %}&status={{ s }}{% endif %}">{{ label }}</a>
-  {% endfor %}
-  <span class="text-muted align-self-center ms-3">نوع:</span>
-  {% for t, label in [('', 'همه'), ('online', 'آنلاین'), ('topup', 'شارژ کیف پول'), ('wallet', 'با کیف پول')] %}
-  <a class="btn btn-sm {{ 'btn-primary' if ptype == t else 'btn-outline-secondary' }}" href="/payments?status={{ status }}{% if t %}&ptype={{ t }}{% endif %}">{{ label }}</a>
-  {% endfor %}
-</div>
-<div class="card">
-  <div class="table-responsive">
-    <table class="table table-hover align-middle mb-0">
-      <thead><tr><th>#</th><th>کاربر</th><th>نوع</th><th>مبلغ</th><th>وضعیت</th><th>Track ID</th><th>زمان ثبت</th><th>زمان پرداخت</th></tr></thead>
-      <tbody>
-        {% for item in payments %}
-        {% set p = item.p %}
-        <tr>
-          <td>{{ p.id }}</td>
-          <td><a href="/users/{{ p.user_id }}">{{ item.first_name or item.username or p.user_id }}</a></td>
-          <td>{{ {'online':'💳 آنلاین','topup':'👛 شارژ کیف پول','wallet':'💻 با کیف پول'}.get(p.type, p.type) }}</td>
-          <td>{{ p.amount | money }}</td>
-          <td>{{ {'pending':'⏳ در انتظار','paid':'✅ موفق','canceled':'🚫 لغو','failed':'⚠️ ناموفق'}.get(p.status, p.status) }}</td>
-          <td dir="ltr">{{ p.track_id or '—' }}</td>
-          <td>{{ p.created_at | fdate }}</td>
-          <td>{{ p.paid_at | fdate if p.paid_at else '—' }}</td>
-        </tr>
-        {% endfor %}
-        {% if not payments %}<tr><td colspan="8" class="text-center text-muted py-4">پرداختی یافت نشد</td></tr>{% endif %}
-      </tbody>
-    </table>
-  </div>
-</div>
+{{ page_header('تراکنش‌ها و پرداخت‌ها', 'سوابق آنلاین، شارژ کیف پول و پرداخت با موجودی', 'credit-card', '<a href="/wallet" class="btn btn-outline-primary"><i class="ti ti-wallet" aria-hidden="true"></i>مدیریت کیف پول</a>') }}
+<div class="card mb-3"><div class="card-body d-flex gap-2 flex-wrap align-items-center"><span class="text-muted">وضعیت:</span>{% for s, label in [('', 'همه'), ('pending', 'در انتظار'), ('paid', 'موفق'), ('failed', 'ناموفق'), ('canceled', 'لغو')] %}<a class="btn btn-sm {{ 'btn-primary' if status == s else 'btn-outline-secondary' }}" href="/payments?ptype={{ ptype }}{% if s %}&status={{ s }}{% endif %}">{{ label }}</a>{% endfor %}<span class="text-muted mx-2">|</span>{% for t, label in [('', 'همه'), ('online', 'آنلاین'), ('topup', 'شارژ کیف پول'), ('wallet', 'با کیف پول')] %}<a class="btn btn-sm {{ 'btn-primary' if ptype == t else 'btn-outline-secondary' }}" href="/payments?status={{ status }}{% if t %}&ptype={{ t }}{% endif %}">{{ label }}</a>{% endfor %}</div></div>
+<div class="card">{% if payments %}<div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr><th>#</th><th>کاربر</th><th>نوع</th><th>مبلغ</th><th>وضعیت</th><th>Track ID</th><th>ثبت</th><th>پرداخت</th></tr></thead><tbody>
+{% for item in payments %}{% set p = item.p %}<tr><td>{{ p.id }}</td><td><a href="/users/{{ p.user_id }}">{{ item.first_name or item.username or p.user_id }}</a></td><td>{% if p.type == 'online' %}<i class="ti ti-world ms-1" aria-hidden="true"></i>آنلاین{% elif p.type == 'topup' %}<i class="ti ti-wallet ms-1" aria-hidden="true"></i>شارژ کیف پول{% else %}<i class="ti ti-device-desktop ms-1" aria-hidden="true"></i>با کیف پول{% endif %}</td><td>{{ p.amount | money }}</td><td>{{ status_badge(p.status) }}</td><td dir="ltr">{{ p.track_id or '—' }}</td><td>{{ p.created_at | fdate }}</td><td>{{ p.paid_at | fdate if p.paid_at else '—' }}</td></tr>{% endfor %}
+</tbody></table></div>{% else %}{{ empty_state('receipt', 'پرداختی یافت نشد', 'تراکنش‌ها با فیلترهای فعلی نمایش داده نمی‌شوند.') }}{% endif %}</div>
 {% endblock %}

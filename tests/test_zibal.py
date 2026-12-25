@@ -4,7 +4,14 @@ import json
 import httpx
 import pytest
 
-from app.services.zibal import SANDBOX_MERCHANT, ZibalError, ZibalGateway, toman_to_rial
+from app.services.zibal import (
+    SANDBOX_MERCHANT,
+    ZibalError,
+    ZibalGateway,
+    payment_page_url,
+    toman_to_rial,
+    validate_amount_toman,
+)
 
 
 def _transport(request_handler):
@@ -68,3 +75,33 @@ async def test_verify_network_error():
 def test_rial_conversion():
     assert toman_to_rial(1) == 10
     assert toman_to_rial(0) == 0
+    assert validate_amount_toman(100) == 100
+    with pytest.raises(ZibalError):
+        validate_amount_toman(99)
+
+
+@pytest.mark.parametrize("value", [100.5, 100.0, True, None])
+def test_amount_validation_rejects_non_integer_values(value):
+    with pytest.raises(ZibalError):
+        validate_amount_toman(value)
+
+
+def test_payment_page_uses_official_start_path():
+    assert payment_page_url(123456) == "https://gateway.zibal.ir/start/123456"
+    with pytest.raises(ZibalError):
+        payment_page_url("not-a-track")
+
+
+@pytest.mark.asyncio
+async def test_request_rejects_too_small_amount_without_calling_gateway():
+    called = False
+
+    def handler(request):
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={"result": 100, "trackId": 1})
+
+    gw = ZibalGateway(SANDBOX_MERCHANT, transport=_transport(handler))
+    with pytest.raises(ZibalError):
+        await gw.request(99, "https://shop.example.com/callback")
+    assert called is False

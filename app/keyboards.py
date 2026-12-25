@@ -25,11 +25,12 @@ def plans_kb(plans: list[Plan]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def pay_method_kb(plan_id: int) -> InlineKeyboardMarkup:
+def pay_method_kb(plan_id: int, checkout_key: str = "") -> InlineKeyboardMarkup:
+    suffix = f":{checkout_key}" if checkout_key else ""
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💳 پرداخت آنلاین", callback_data=f"pay:{plan_id}:online")],
-            [InlineKeyboardButton(text="👛 پرداخت از کیف پول", callback_data=f"pay:{plan_id}:wallet")],
+            [InlineKeyboardButton(text="💳 پرداخت آنلاین", callback_data=f"pay:{plan_id}:online{suffix}")],
+            [InlineKeyboardButton(text="👛 پرداخت از کیف پول", callback_data=f"pay:{plan_id}:wallet{suffix}")],
             [InlineKeyboardButton(text="« بازگشت به پلن‌ها", callback_data="plans:back")],
         ]
     )
@@ -64,11 +65,12 @@ def sub_detail_kb(order_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def renew_method_kb(order_id: int) -> InlineKeyboardMarkup:
+def renew_method_kb(order_id: int, checkout_key: str = "") -> InlineKeyboardMarkup:
+    suffix = f":{checkout_key}" if checkout_key else ""
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💳 پرداخت آنلاین", callback_data=f"renewpay:{order_id}:online")],
-            [InlineKeyboardButton(text="👛 پرداخت از کیف پول", callback_data=f"renewpay:{order_id}:wallet")],
+            [InlineKeyboardButton(text="💳 پرداخت آنلاین", callback_data=f"renewpay:{order_id}:online{suffix}")],
+            [InlineKeyboardButton(text="👛 پرداخت از کیف پول", callback_data=f"renewpay:{order_id}:wallet{suffix}")],
             [InlineKeyboardButton(text="« بازگشت", callback_data=f"sub:{order_id}")],
         ]
     )
@@ -77,11 +79,20 @@ def renew_method_kb(order_id: int) -> InlineKeyboardMarkup:
 WALLET_AMOUNTS = [100000, 250000, 500000, 1000000]
 
 
-def wallet_kb() -> InlineKeyboardMarkup:
+def wallet_kb(
+    checkout_key: str = "", *, checkout_keys: dict[int | str, str] | None = None
+) -> InlineKeyboardMarkup:
+    # A menu can contain several different purchases.  New handlers provide a
+    # key per button; the old single-key API remains compatible for old code.
+    keys = checkout_keys or {}
     rows = []
     for amount in WALLET_AMOUNTS:
-        rows.append([InlineKeyboardButton(text=f"{amount:,} تومان", callback_data=f"topup:{amount}")])
-    rows.append([InlineKeyboardButton(text="✍️ مبلغ دلخواه", callback_data="topup:custom")])
+        key = keys.get(amount, checkout_key)
+        suffix = f":{key}" if key else ""
+        rows.append([InlineKeyboardButton(text=f"{amount:,} تومان", callback_data=f"topup:{amount}{suffix}")])
+    custom_key = keys.get("custom", checkout_key)
+    custom_suffix = f":{custom_key}" if custom_key else ""
+    rows.append([InlineKeyboardButton(text="✍️ مبلغ دلخواه", callback_data=f"topup:custom{custom_suffix}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
