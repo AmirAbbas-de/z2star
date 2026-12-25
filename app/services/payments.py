@@ -30,6 +30,11 @@ class NotEnoughBalance(Exception):
     pass
 
 
+def open_panel(server: Server) -> XUIPanel:
+    """ساخت یک کلاینت احراز هویت‌شده برای سرور؛ نشست در همان instance نگه داشته می‌شود."""
+    return XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+
+
 # ---------- درگاه ----------
 
 async def get_gateway(session) -> ZibalGateway:
@@ -184,7 +189,7 @@ async def provision_order(session, order: Order) -> dict:
     """ساخت کلاینت روی اینباند پنل و ثبت مشخصات در سفارش. خروجی برای ساخت پیام."""
     plan = await _load_plan_with_server(session, order.plan_id)
     server = plan.server
-    panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+    panel = open_panel(server)
     try:
         inbounds = await panel.get_inbounds()
         inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(plan.inbound_id)), None)
@@ -224,7 +229,7 @@ async def extend_subscription(session, order: Order) -> dict:
     """تمدید یک اشتراک موجود: تمدید زمان و افزودن حجم روی همان کلاینت پنل."""
     plan = await _load_plan_with_server(session, order.plan_id)
     server = plan.server
-    panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+    panel = open_panel(server)
     try:
         inbounds = await panel.get_inbounds()
         inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(plan.inbound_id)), None)
@@ -394,7 +399,7 @@ async def order_configs_live(session, order: Order) -> dict:
     """دریافت کانفیگ‌های زنده سفارش از پنل (برای ارسال مجدد و نمایش)."""
     plan = await _load_plan_with_server(session, order.plan_id)
     server = plan.server
-    panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+    panel = open_panel(server)
     try:
         inbounds = await panel.get_inbounds()
         inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(plan.inbound_id)), None)
@@ -423,7 +428,7 @@ async def order_configs_live(session, order: Order) -> dict:
 async def admin_toggle_client(session, order: Order, enable: bool) -> None:
     plan = await _load_plan_with_server(session, order.plan_id)
     server = plan.server
-    panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+    panel = open_panel(server)
     try:
         inbounds = await panel.get_inbounds()
         inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(plan.inbound_id)), None)
@@ -444,7 +449,7 @@ async def admin_toggle_client(session, order: Order, enable: bool) -> None:
 async def admin_reset_traffic(session, order: Order) -> None:
     plan = await _load_plan_with_server(session, order.plan_id)
     server = plan.server
-    panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+    panel = open_panel(server)
     try:
         await panel.reset_traffic(int(plan.inbound_id), order.remark or "")
     finally:
@@ -454,7 +459,7 @@ async def admin_reset_traffic(session, order: Order) -> None:
 async def admin_delete_client(session, order: Order) -> None:
     plan = await _load_plan_with_server(session, order.plan_id)
     server = plan.server
-    panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+    panel = open_panel(server)
     try:
         if order.client_uuid:
             try:

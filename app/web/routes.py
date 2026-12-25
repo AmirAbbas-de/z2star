@@ -31,7 +31,8 @@ from app.models import (
     set_setting,
 )
 from app.services import payments as svc
-from app.services.xui import XUIError, XUIPanel
+from app.services.payments import open_panel
+from app.services.xui import XUIError, XUIPanel  # XUIPanel برای روت‌های مستقیم پنل
 from app.web.auth import checked_form, ensure_csrf, is_logged_in, login_redirect
 
 log = logging.getLogger(__name__)
@@ -355,7 +356,7 @@ async def server_detail(request: Request, server_id: int):
     inbounds = None
     error = None
     try:
-        panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+        panel = open_panel(server)
         try:
             inbounds = await asyncio.wait_for(panel.get_inbounds(), timeout=20)
         finally:
@@ -445,7 +446,7 @@ async def server_inbounds_json(request: Request, server_id: int):
     if server is None:
         return JSONResponse({"ok": False, "message": "سرور یافت نشد"}, status_code=404)
     try:
-        panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+        panel = open_panel(server)
         try:
             inbounds = await asyncio.wait_for(panel.get_inbounds(), timeout=15)
         finally:

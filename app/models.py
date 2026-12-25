@@ -45,7 +45,7 @@ class Server(Base):
     password: Mapped[str] = mapped_column(String(128))
     public_address: Mapped[str | None] = mapped_column(String(255), nullable=True)  # آدرس اتصال کاربران (اگر خالی باشد از دامنه پنل استفاده می‌شود)
     sub_base_url: Mapped[str | None] = mapped_column(String(255), nullable=True)  # مثل https://panel.example.com/sub
-    verify_ssl: Mapped[bool] = mapped_column(Boolean, default=False)
+    verify_ssl: Mapped[bool] = mapped_column(Boolean, default=True)  # پیش‌فرض: تایید گواهی SSL پنل
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc)
 
