@@ -18,7 +18,7 @@ from app.database import get_session
 from app.models import Order, Payment, Plan, User, get_setting
 from app.services import payments as svc
 from app.services.xui import XUIError
-from app.services.zibal import ZibalError
+from app.services.zibal import ZibalError, payment_page_url
 
 log = logging.getLogger(__name__)
 router = Router(name="user")
@@ -214,8 +214,8 @@ async def cb_start_payment(cb: CallbackQuery, state: FSMContext):
             except ZibalError as e:
                 await _respond(cb, f"❌ خطا در ایجاد پرداخت:\n{e}")
                 return
-            link = f"https://gateway.zibal.ir/{payment.track_id}"
-            await _safe_edit(cb, texts.pay_link_text(plan.name, plan.price, payment.track_id), keyboards.payment_kb(payment.id, link))
+            link = payment_page_url(payment.track_id)
+            await _safe_edit(cb, texts.pay_link_text(plan.name, payment.amount, payment.track_id), keyboards.payment_kb(payment.id, link))
         else:  # wallet
             try:
                 order = await svc.buy_with_wallet(session, user, plan)
@@ -256,9 +256,14 @@ async def cb_check_payment(cb: CallbackQuery):
             await _safe_edit(cb, texts.PAYMENT_FAIL + f"\n({result.get('message') or ''})")
             return
 
-        if result.get("already"):
+        if result.get("already") and payment.type == "topup":
             await _safe_edit(cb, texts.PAYMENT_ALREADY)
             return
+        if result.get("already") and payment.order_id:
+            existing_order = await session.get(Order, payment.order_id)
+            if existing_order is not None and existing_order.status == "delivered":
+                await _safe_edit(cb, texts.PAYMENT_ALREADY)
+                return
 
         err = await svc.fulfill_paid_payment(session, result["payment"])
         if err:
@@ -432,8 +437,8 @@ async def cb_renew_pay(cb: CallbackQuery, state: FSMContext):
             except ZibalError as e:
                 await _respond(cb, f"❌ خطا در ایجاد پرداخت:\n{e}")
                 return
-            link = f"https://gateway.zibal.ir/{payment.track_id}"
-            await _safe_edit(cb, texts.pay_link_text(plan.name, plan.price, payment.track_id), keyboards.payment_kb(payment.id, link))
+            link = payment_page_url(payment.track_id)
+            await _safe_edit(cb, texts.pay_link_text(plan.name, payment.amount, payment.track_id), keyboards.payment_kb(payment.id, link))
         else:
             try:
                 renewal = await svc.buy_with_wallet(session, user, plan, renew_for_order_id=order.id)
@@ -441,11 +446,10 @@ async def cb_renew_pay(cb: CallbackQuery, state: FSMContext):
                 await _respond(cb, texts.INSUFFICIENT)
                 return
             try:
-                result = await svc.extend_subscription(session, order)
+                result = await svc.fulfill_wallet_renewal(session, order, renewal)
             except XUIError as e:
                 await _respond(cb, "⚠️ خطا در تمدید: " + str(e))
                 return
-            await session.commit()
             await _respond(cb, texts.payment_successful(plan.name))
             await svc.send_to_user(user.id, svc._renew_done_text(order, plan=plan, result=result))
 
@@ -500,7 +504,7 @@ async def fsm_topup_amount(message: Message, state: FSMContext):
         except ZibalError as e:
             await message.answer(f"❌ خطا در ایجاد پرداخت:\n{e}")
             return
-    link = f"https://gateway.zibal.ir/{payment.track_id}"
+    link = payment_page_url(payment.track_id)
     await message.answer(texts.topup_link_text(amount, payment.track_id), reply_markup=keyboards.payment_kb(payment.id, link))
 
 
@@ -517,7 +521,7 @@ async def _make_topup(cb: CallbackQuery, amount: int, state: FSMContext):
         except ZibalError as e:
             await _respond(cb, f"❌ خطا در ایجاد پرداخت:\n{e}")
             return
-    link = f"https://gateway.zibal.ir/{payment.track_id}"
+    link = payment_page_url(payment.track_id)
     await _respond(cb, texts.topup_link_text(amount, payment.track_id), reply_markup=keyboards.payment_kb(payment.id, link))
 
 

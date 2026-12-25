@@ -1,11 +1,10 @@
 """لایه پرداخت و فعال‌سازی/تمدید اشتراک: زیبال + 3x-ui + ارسال به کاربر."""
 from __future__ import annotations
 
+import asyncio
 import logging
-import secrets
-import time
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 
 from app.config import now_utc, settings
@@ -21,7 +20,7 @@ from app.services.xui import (
     new_sub_id,
     now_ms,
 )
-from app.services.zibal import ZibalError, ZibalGateway, payment_page_url
+from app.services.zibal import ZibalError, ZibalGateway
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +32,81 @@ class NotEnoughBalance(Exception):
 def open_panel(server: Server) -> XUIPanel:
     """ساخت یک کلاینت احراز هویت‌شده برای سرور؛ نشست در همان instance نگه داشته می‌شود."""
     return XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+
+
+# ساخت پرداخت غیر idempotent و خرید با کیف پول باید در یک process سریال شوند.
+# قفل‌ها فقط از duplicate-click جلوگیری می‌کنند؛ verify با claim اتمی دیتابیس امن است.
+_payment_create_lock = asyncio.Lock()
+_wallet_purchase_lock = asyncio.Lock()
+_order_locks: dict[int, asyncio.Lock] = {}
+
+
+def _order_lock(order_id: int) -> asyncio.Lock:
+    return _order_locks.setdefault(order_id, asyncio.Lock())
+
+
+def _renewal_filter(order_id: int | None):
+    return Order.renew_for_order_id.is_(None) if order_id is None else Order.renew_for_order_id == order_id
+
+
+async def _existing_online_payment(session, user: User, plan: Plan, renew_for_order_id: int | None) -> Payment | None:
+    orders = (
+        await session.execute(
+            select(Order)
+            .where(
+                Order.user_id == user.id,
+                Order.plan_id == plan.id,
+                Order.status == "pending",
+                _renewal_filter(renew_for_order_id),
+            )
+            .order_by(Order.id.desc())
+            .limit(10)
+        )
+    ).scalars().all()
+    for order in orders:
+        payment = (
+            await session.execute(
+                select(Payment)
+                .where(
+                    Payment.order_id == order.id,
+                    Payment.type == "online",
+                    Payment.status == "pending",
+                    Payment.track_id.is_not(None),
+                )
+                .order_by(Payment.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if payment is not None:
+            return payment
+    return None
+
+
+async def _save_new_payment(session, payment: Payment, order: Order | None, gateway_args: dict) -> Payment:
+    """ابتدا pending را commit می‌کنیم تا click تکراری آن را ببیند؛ سپس یک request می‌زنیم."""
+    await session.commit()
+    try:
+        gateway = await get_gateway(session)
+        track_id = await gateway.request(**gateway_args)
+    except ZibalError:
+        payment.status = "failed"
+        if order is not None and order.status == "pending":
+            order.status = "canceled"
+        await session.commit()
+        raise
+    except Exception:
+        # خطای غیرمنتظره هم نباید pending بدون trackId برای retry کور باقی بماند.
+        payment.status = "failed"
+        if order is not None and order.status == "pending":
+            order.status = "canceled"
+        try:
+            await session.commit()
+        except Exception:
+            await session.rollback()
+        raise
+    payment.track_id = track_id
+    await session.commit()
+    return payment
 
 
 # ---------- درگاه ----------
@@ -47,133 +121,295 @@ async def get_gateway(session) -> ZibalGateway:
 # ---------- ساخت پرداخت ----------
 
 async def create_online_order_payment(session, user: User, plan: Plan, renew_for_order_id: int | None = None) -> Payment:
-    order = Order(
-        user_id=user.id,
-        plan_id=plan.id,
-        amount=plan.price,
-        status="pending",
-        renew_for_order_id=renew_for_order_id,
-    )
-    session.add(order)
-    await session.flush()
-
-    payment = Payment(user_id=user.id, type="online", order_id=order.id, amount=plan.price, status="pending")
-    session.add(payment)
-    await session.flush()
-
-    gateway = await get_gateway(session)
-    callback = f"{settings.base_url}/payment/callback"
-    track_id = await gateway.request(
-        amount_toman=plan.price,
-        callback_url=callback,
-        order_id=order.id,
-        description=f"خرید اشتراک - سفارش {order.id}",
-    )
-    payment.track_id = track_id
-    await session.commit()
-    return payment
+    if user is None:
+        raise ZibalError("کاربر یافت نشد")
+    async with _payment_create_lock:
+        existing = await _existing_online_payment(session, user, plan, renew_for_order_id)
+        if existing is not None:
+            return existing
+        order = Order(
+            user_id=user.id,
+            plan_id=plan.id,
+            amount=plan.price,
+            status="pending",
+            renew_for_order_id=renew_for_order_id,
+        )
+        session.add(order)
+        await session.flush()
+        payment = Payment(user_id=user.id, type="online", order_id=order.id, amount=plan.price, status="pending")
+        session.add(payment)
+        await session.flush()
+        return await _save_new_payment(
+            session,
+            payment,
+            order,
+            {
+                "amount_toman": plan.price,
+                "callback_url": f"{settings.base_url}/payment/callback",
+                "order_id": order.id,
+                "description": f"خرید اشتراک - سفارش {order.id}",
+            },
+        )
 
 
 async def create_topup_payment(session, user: User, amount: int) -> Payment:
-    payment = Payment(user_id=user.id, type="topup", amount=amount, status="pending")
-    session.add(payment)
-    await session.flush()
+    if user is None:
+        raise ZibalError("کاربر یافت نشد")
+    # اعتبارسنجی قبل از ساخت رکورد و قبل از هر request به درگاه.
+    from app.services.zibal import validate_amount_toman
 
-    gateway = await get_gateway(session)
-    callback = f"{settings.base_url}/payment/callback"
-    track_id = await gateway.request(
-        amount_toman=amount,
-        callback_url=callback,
-        order_id=f"topup-{payment.id}",
-        description="شارژ کیف پول",
-    )
-    payment.track_id = track_id
-    await session.commit()
-    return payment
+    amount = validate_amount_toman(amount)
+    async with _payment_create_lock:
+        existing = (
+            await session.execute(
+                select(Payment)
+                .where(
+                    Payment.user_id == user.id,
+                    Payment.type == "topup",
+                    Payment.amount == amount,
+                    Payment.status == "pending",
+                    Payment.track_id.is_not(None),
+                )
+                .order_by(Payment.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            return existing
+        payment = Payment(user_id=user.id, type="topup", amount=amount, status="pending")
+        session.add(payment)
+        await session.flush()
+        return await _save_new_payment(
+            session,
+            payment,
+            None,
+            {
+                "amount_toman": amount,
+                "callback_url": f"{settings.base_url}/payment/callback",
+                "order_id": f"topup-{payment.id}",
+                "description": "شارژ کیف پول",
+            },
+        )
 
 
 # ---------- تایید پرداخت ----------
 
+def _expected_gateway_order_id(payment: Payment) -> str | None:
+    if payment.type == "topup":
+        return f"topup-{payment.id}"
+    return str(payment.order_id) if payment.order_id is not None else None
+
+
+def _verify_match(payment: Payment, result: dict) -> tuple[bool, str]:
+    """مبلغ و correlation کال‌بک را با رکورد محلی مقایسه می‌کند."""
+    try:
+        returned_amount = int(result.get("amount"))
+    except (TypeError, ValueError):
+        return False, "مبلغ تاییدشده از درگاه دریافت نشد"
+    if returned_amount != int(payment.amount) * 10:
+        return False, "مبلغ پرداخت با سفارش محلی مطابقت ندارد"
+    expected_order = _expected_gateway_order_id(payment)
+    returned_order = result.get("orderId")
+    if returned_order is not None and expected_order is not None and str(returned_order) != expected_order:
+        return False, "شناسه سفارش در پاسخ درگاه مطابقت ندارد"
+    returned_track = result.get("trackId")
+    if returned_track is not None:
+        try:
+            if int(returned_track) != int(payment.track_id):
+                return False, "شناسه تراکنش در پاسخ درگاه مطابقت ندارد"
+        except (TypeError, ValueError):
+            return False, "شناسه تراکنش در پاسخ درگاه نامعتبر است"
+    status = result.get("status")
+    if status is not None:
+        try:
+            if int(status) != 1:
+                return False, "پرداخت هنوز تایید نهایی نشده است"
+        except (TypeError, ValueError):
+            return False, "وضعیت پرداخت از درگاه نامعتبر است"
+    return True, ""
+
+
+async def _mark_failed_payment(session, payment: Payment, gateway_status=None) -> None:
+    if payment.status == "paid":
+        return
+    payment.status = "canceled" if gateway_status == 3 else "failed"
+    if payment.order_id is not None:
+        order = await session.get(Order, payment.order_id)
+        if order is not None and order.status == "pending":
+            order.status = "canceled"
+    await session.commit()
+
+
 async def verify_payment(session, track_id: int | str) -> dict:
-    """تایید پرداخت نزد زیبال و ثبت نتیجه. اگر قبلا پردازش شده باشد idempotent است."""
+    """تایید authoritative و credit اتمی؛ تکرار callback باعث credit دوگانه نمی‌شود."""
+    try:
+        track_id = int(track_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "code": "not_found", "message": "شناسه پرداخت نامعتبر است"}
     payment = (
-        await session.execute(select(Payment).where(Payment.track_id == int(track_id)))
+        await session.execute(select(Payment).where(Payment.track_id == track_id))
     ).scalar_one_or_none()
     if payment is None:
         return {"ok": False, "code": "not_found", "message": "پرداخت با این شناسه یافت نشد"}
     if payment.status == "paid":
         return {"ok": True, "already": True, "payment": payment, "message": "این پرداخت قبلا تایید شده است"}
+    if payment.status in ("failed", "canceled", "expired"):
+        return {"ok": False, "code": payment.status, "message": "این پرداخت ناموفق یا منقضی شده است", "payment": payment}
+
+    user = await session.get(User, payment.user_id)
+    order = await session.get(Order, payment.order_id) if payment.order_id is not None else None
+    if user is None or (payment.type != "topup" and order is None):
+        return {"ok": False, "code": "invalid_local_payment", "message": "رکورد پرداخت ناقص است"}
+    if payment.type != "topup" and int(order.amount) != int(payment.amount):
+        return {"ok": False, "code": "amount_mismatch", "message": "مبلغ پرداخت و سفارش مطابقت ندارد"}
 
     gateway = await get_gateway(session)
-    res = await gateway.verify(payment.track_id)
+    res = await gateway.verify(track_id)
+    # اگر verify بعد از موفقیت اما قبل از commit محلی تکرار شود، 201 برمی‌گردد.
+    # با inquiry مبلغ/orderId را دوباره authoritative می‌خوانیم.
+    if res.get("result") == 201:
+        res = await gateway.inquiry(track_id)
     if res.get("result") != 100:
-        return {"ok": False, "code": "unverified", "message": res.get("message") or "پرداخت ناموفق بود", "payment": payment}
+        gateway_status = res.get("status")
+        try:
+            gateway_status = int(gateway_status) if gateway_status is not None else None
+        except (TypeError, ValueError):
+            gateway_status = None
+        if res.get("result") in (202, 203) or gateway_status in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 18, -2):
+            await _mark_failed_payment(session, payment, gateway_status)
+        return {
+            "ok": False,
+            "code": "unverified",
+            "message": res.get("message") or "پرداخت ناموفق بود",
+            "payment": payment,
+            "gateway_status": gateway_status,
+        }
+
+    matches, message = _verify_match(payment, res)
+    if not matches:
+        # مبلغ/correlation نادرست هرگز credit نمی‌شود و برای بررسی دستی failed می‌ماند.
+        await _mark_failed_payment(session, payment)
+        return {"ok": False, "code": "verification_mismatch", "message": message, "payment": payment}
+
+    paid_at = now_utc()
+    payment_id = payment.id
+    # تنها یک transaction می‌تواند pending -> paid را claim کند؛ credit و order در همان transaction.
+    claimed = await session.execute(
+        update(Payment)
+        .where(Payment.id == payment_id, Payment.status == "pending")
+        .values(status="paid", paid_at=paid_at)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        await session.rollback()
+        fresh = await session.get(Payment, payment_id)
+        if fresh is not None and fresh.status == "paid":
+            return {"ok": True, "already": True, "payment": fresh, "message": "این پرداخت قبلا پردازش شده است"}
+        return {"ok": False, "code": "payment_claim_failed", "message": "وضعیت پرداخت تغییر کرده است", "payment": fresh}
 
     payment.status = "paid"
-    payment.paid_at = now_utc()
-    user = await session.get(User, payment.user_id)
-
+    payment.paid_at = paid_at
     if payment.type == "topup":
-        user.balance += int(payment.amount)
+        await session.execute(
+            update(User)
+            .where(User.id == user.id)
+            .values(balance=User.balance + int(payment.amount))
+            .execution_options(synchronize_session=False)
+        )
+        await session.refresh(user)
     else:
-        order = await session.get(Order, payment.order_id)
-        if order is not None:
-            order.status = "paid"
-            order.paid_at = now_utc()
-            await grant_referral_bonus(session, user, int(order.amount))
+        order.status = "paid"
+        order.paid_at = paid_at
+        await grant_referral_bonus(session, user, int(order.amount))
     await session.commit()
+    await session.refresh(payment)
     return {"ok": True, "payment": payment, "message": "پرداخت با موفقیت تایید شد"}
 
 
 async def grant_referral_bonus(session, user: User, amount: int) -> None:
-    """پورسانت معرف روی اولین خرید موفق کاربر."""
+    """پورسانت معرف فقط روی اولین خرید و با claim اتمی داده می‌شود."""
     if user.first_purchase_at is not None:
         return
-    if user.referred_by_id:
-        referrer = await session.get(User, user.referred_by_id)
-        if referrer is not None and not referrer.is_banned:
-            try:
-                percent = int(await get_setting(session, "referral_percent", "10") or "0")
-            except ValueError:
-                percent = 0
-            bonus = int(amount) * percent // 100
-            if bonus > 0:
-                referrer.balance += int(bonus)
-                from app.bot.runner import get_bot
+    first_purchase_at = now_utc()
+    claimed = await session.execute(
+        update(User)
+        .where(User.id == user.id, User.first_purchase_at.is_(None))
+        .values(first_purchase_at=first_purchase_at)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        return
+    user.first_purchase_at = first_purchase_at
+    if not user.referred_by_id:
+        return
+    referrer = await session.get(User, user.referred_by_id)
+    if referrer is None or referrer.is_banned:
+        return
+    try:
+        percent = int(await get_setting(session, "referral_percent", "10") or "0")
+    except ValueError:
+        percent = 0
+    bonus = int(amount) * percent // 100
+    if bonus <= 0:
+        return
+    await session.execute(
+        update(User)
+        .where(User.id == referrer.id)
+        .values(balance=User.balance + bonus)
+        .execution_options(synchronize_session=False)
+    )
+    await session.refresh(referrer)
+    from app.bot.runner import get_bot
 
-                bot = get_bot()
-                if bot:
-                    try:
-                        await bot.send_message(
-                            referrer.id,
-                            f"🎁 <b>{bonus:,} تومان</b> پورسانت معرفی به حساب شما اضافه شد.",
-                        )
-                    except Exception:
-                        pass
-    user.first_purchase_at = now_utc()
+    bot = get_bot()
+    if bot:
+        try:
+            await bot.send_message(
+                referrer.id,
+                f"🎁 <b>{bonus:,} تومان</b> پورسانت معرفی به حساب شما اضافه شد.",
+            )
+        except Exception:
+            pass
 
 
 # ---------- پرداخت با کیف پول ----------
 
 async def buy_with_wallet(session, user: User, plan: Plan, renew_for_order_id: int | None = None) -> Order:
-    if user.balance < plan.price:
-        raise NotEnoughBalance(f"موجودی کیف پول شما {user.balance:,} تومان است")
-    user.balance -= int(plan.price)
-    order = Order(
-        user_id=user.id,
-        plan_id=plan.id,
-        amount=plan.price,
-        status="paid",
-        paid_at=now_utc(),
-        renew_for_order_id=renew_for_order_id,
-    )
-    session.add(order)
-    await session.flush()
-    payment = Payment(user_id=user.id, type="wallet", order_id=order.id, amount=plan.price, status="paid", paid_at=now_utc())
-    session.add(payment)
-    await grant_referral_bonus(session, user, int(plan.price))
-    await session.commit()
-    return order
+    if user is None:
+        raise NotEnoughBalance("کاربر یافت نشد")
+    price = int(plan.price)
+    if price < 0:
+        raise NotEnoughBalance("مبلغ پلن نامعتبر است")
+    async with _wallet_purchase_lock:
+        if user.balance < price:
+            raise NotEnoughBalance(f"موجودی کیف پول شما {user.balance:,} تومان است")
+        # شرط balance >= price در خود UPDATE؛ از overspend در requests هم‌زمان جلوگیری می‌کند.
+        updated = await session.execute(
+            update(User)
+            .where(User.id == user.id, User.balance >= price)
+            .values(balance=User.balance - price)
+            .execution_options(synchronize_session=False)
+        )
+        if updated.rowcount != 1:
+            await session.rollback()
+            raise NotEnoughBalance("موجودی کیف پول کافی نیست")
+        await session.refresh(user)
+        paid_at = now_utc()
+        order = Order(
+            user_id=user.id,
+            plan_id=plan.id,
+            amount=price,
+            status="paid",
+            paid_at=paid_at,
+            renew_for_order_id=renew_for_order_id,
+        )
+        session.add(order)
+        await session.flush()
+        payment = Payment(user_id=user.id, type="wallet", order_id=order.id, amount=price, status="paid", paid_at=paid_at)
+        session.add(payment)
+        await grant_referral_bonus(session, user, price)
+        await session.commit()
+        return order
 
 
 # ---------- فعال‌سازی (ساخت کانفیگ روی 3x-ui) ----------
@@ -265,6 +501,16 @@ async def extend_subscription(session, order: Order) -> dict:
     return {"links": links, "sub_link": sub_link, "client": client, "inbound": inbound, "renewed": True}
 
 
+async def fulfill_wallet_renewal(session, original: Order, renewal: Order) -> dict:
+    """تمدید wallet را با همان lock fulfillment آنلاین یکسان می‌کند."""
+    async with _order_lock(original.id):
+        await session.refresh(original)
+        result = await extend_subscription(session, original)
+        renewal.status = "delivered"
+        await session.commit()
+        return result
+
+
 def _clients_of(inbound: dict) -> list[dict]:
     import json as _json
 
@@ -294,7 +540,7 @@ async def send_to_user(chat_id: int, text: str) -> bool:
 
 # ---------- اجرای کامل پس از پرداخت موفق ----------
 
-async def fulfill_paid_payment(session, payment: Payment) -> str | None:
+async def _fulfill_paid_payment_unlocked(session, payment: Payment) -> str | None:
     """فعال‌سازی/تمدید اشتراک یا شارژ کیف پول پس از تایید پرداخت. خطا را برمی‌گرداند (یا None)."""
     user = await session.get(User, payment.user_id)
 
@@ -305,11 +551,20 @@ async def fulfill_paid_payment(session, payment: Payment) -> str | None:
     order = await session.get(Order, payment.order_id)
     if order is None:
         return "سفارش مرتبط با این پرداخت یافت نشد"
+    if order.status == "delivered":
+        return None
+    if order.status != "paid":
+        return "سفارش برای فعال‌سازی مجدد آماده نیست؛ پشتیبانی بررسی کند"
+    if user is None:
+        return "کاربر مرتبط با پرداخت یافت نشد"
 
     try:
         if order.renew_for_order_id:
             original = await session.get(Order, order.renew_for_order_id)
+            if original is None:
+                return "اشتراک اصلی برای تمدید یافت نشد"
             result = await extend_subscription(session, original)
+            order.status = "delivered"
             await send_to_user(
                 user.id,
                 _renew_done_text(original, plan=await _load_plan_with_server(session, order.plan_id), result=result),
@@ -332,8 +587,12 @@ async def fulfill_paid_payment(session, payment: Payment) -> str | None:
         return str(e)
 
 
-async def fulfill_new_order(session, order: Order) -> str | None:
+async def _fulfill_new_order_unlocked(session, order: Order) -> str | None:
     """فعال‌سازی یک سفارش پرداخت‌شده (مثلا خرید با کیف پول) و ارسال کانفیگ."""
+    if order.status == "delivered":
+        return None
+    if order.status != "paid":
+        return "سفارش پرداخت‌شده نیست"
     try:
         result = await provision_order(session, order)
         plan = await _load_plan_with_server(session, order.plan_id)
@@ -345,6 +604,24 @@ async def fulfill_new_order(session, order: Order) -> str | None:
         await session.commit()
         log.error("provision failed for order %s: %s", order.id, e)
         return str(e)
+
+
+async def fulfill_paid_payment(session, payment: Payment) -> str | None:
+    """فعال‌سازی هر سفارش را per-order serialized می‌کند تا callback تکراری client دوم نسازد."""
+    if payment.type == "topup":
+        return await _fulfill_paid_payment_unlocked(session, payment)
+    order = await session.get(Order, payment.order_id)
+    if order is None:
+        return "سفارش مرتبط با این پرداخت یافت نشد"
+    async with _order_lock(order.id):
+        await session.refresh(order)
+        return await _fulfill_paid_payment_unlocked(session, payment)
+
+
+async def fulfill_new_order(session, order: Order) -> str | None:
+    async with _order_lock(order.id):
+        await session.refresh(order)
+        return await _fulfill_new_order_unlocked(session, order)
 
 
 # ---------- متن پیام‌ها ----------

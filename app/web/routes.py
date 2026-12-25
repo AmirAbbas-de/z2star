@@ -764,44 +764,60 @@ async def settings_submit(request: Request):
 
 @router.get("/payment/callback", response_class=HTMLResponse)
 async def zibal_callback(request: Request):
-    from urllib.parse import parse_qs, urlparse
-
-    qs = parse_qs(urlparse(str(request.url)).query)
-    track_id_raw = (qs.get("trackId") or [""])[0]
+    """Callback تنها یک سیگنال است؛ اعتبارسنجی همیشه با verify/inquiry انجام می‌شود."""
+    qs = request.query_params
+    track_id_raw = qs.get("trackId", "")
     ok = False
     message = ""
     plan_name = None
     bot_username = ""
     try:
-        if not track_id_raw.isdigit():
+        if not track_id_raw.isdigit() or int(track_id_raw) <= 0:
             message = "پارامترهای کال‌بک نامعتبر است"
         else:
+            track_id = int(track_id_raw)
             async with get_session() as session:
                 bot_username = await get_setting(session, "bot_username", "")
-                result = await svc.verify_payment(session, int(track_id_raw))
+                payment = (
+                    await session.execute(select(Payment).where(Payment.track_id == track_id))
+                ).scalar_one_or_none()
+                callback_order = qs.get("orderId")
+                if payment is not None and callback_order:
+                    expected = f"topup-{payment.id}" if payment.type == "topup" else str(payment.order_id)
+                    if callback_order != expected:
+                        message = "شناسه سفارش کال‌بک با پرداخت محلی مطابقت ندارد"
+                        return await render(request, "callback_result.html", ok=False, message=message, bot_username=bot_username)
+
+                # success/status کال‌بک قابل جعل هستند؛ حتی برای failed هم verify authoritative لازم است.
+                result = await svc.verify_payment(session, track_id)
                 if not result["ok"]:
                     message = result.get("message") or "پرداخت تایید نشد"
                 else:
                     payment = result["payment"]
-                    if result.get("already"):
-                        message = texts.PAYMENT_ALREADY
-                    elif payment.type == "topup":
-                        ok = True
-                        message = f"کیف پول شما به مبلغ {payment.amount:,} تومان شارژ شد ✅"
-                    else:
-                        err = await svc.fulfill_paid_payment(session, payment)
-                        if err:
-                            message = "پرداخت انجام شد اما فعال‌سازی اشتراک با خطا مواجه شد؛ پشتیبانی رسیدگی می‌کند ⚠️"
+                    if payment.type == "topup":
+                        if result.get("already"):
+                            message = texts.PAYMENT_ALREADY
                         else:
+                            await svc.fulfill_paid_payment(session, payment)
                             ok = True
-                            order = await session.get(Order, payment.order_id) if payment.order_id else None
-                            if order is not None:
-                                plan = await session.get(Plan, order.plan_id)
-                                plan_name = plan.name if plan else None
-                            message = texts.payment_successful(plan_name)
-    except Exception as e:
+                            message = f"کیف پول شما به مبلغ {payment.amount:,} تومان شارژ شد ✅"
+                    else:
+                        order = await session.get(Order, payment.order_id) if payment.order_id else None
+                        if result.get("already") and order is not None and order.status == "delivered":
+                            message = texts.PAYMENT_ALREADY
+                        else:
+                            err = await svc.fulfill_paid_payment(session, payment)
+                            if err:
+                                message = "پرداخت انجام شد اما فعال‌سازی اشتراک با خطا مواجه شد؛ پشتیبانی رسیدگی می‌کند ⚠️"
+                            else:
+                                ok = True
+                                if order is not None:
+                                    plan = await session.get(Plan, order.plan_id)
+                                    plan_name = plan.name if plan else None
+                                message = texts.payment_successful(plan_name)
+    except Exception:
         log.exception("callback error")
-        message = f"خطا در پردازش پرداخت: {e}"
+        message = "خطا در پردازش پرداخت؛ لطفا بعدا وضعیت تراکنش را بررسی کنید"
 
     return await render(
         request,

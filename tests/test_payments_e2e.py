@@ -16,6 +16,7 @@ from sqlalchemy import select  # noqa: E402
 from app.database import get_session, init_db  # noqa: E402
 from app.models import Order, Payment, Plan, Server, User  # noqa: E402
 from app.services import payments as svc  # noqa: E402
+from app.services.zibal import payment_page_url  # noqa: E402
 
 
 # ---------- شبیه‌ساز 3x-ui ----------
@@ -75,14 +76,31 @@ class Fake3XUI(httpx.AsyncBaseTransport):
 # ---------- شبیه‌ساز زیبال ----------
 
 class FakeZibal(httpx.AsyncBaseTransport):
+    def __init__(self):
+        self.tracks = {}
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content)
         if path == "/v1/request":
             assert body["amount"] % 10 == 0  # تومان -> ریال
-            return httpx.Response(200, json={"trackId": 987654321, "result": 100})
-        if path == "/v1/verify":
-            return httpx.Response(200, json={"result": 100, "status": 1, "amount": body.get("amount", 0), "paidAt": "now"})
+            track_id = 987654321
+            self.tracks[track_id] = {"amount": body["amount"], "orderId": body.get("orderId")}
+            return httpx.Response(200, json={"trackId": track_id, "result": 100})
+        if path in ("/v1/verify", "/v1/inquiry"):
+            track_id = body["trackId"]
+            saved = self.tracks.get(track_id, {"amount": 990000, "orderId": "1"})
+            return httpx.Response(
+                200,
+                json={
+                    "result": 100,
+                    "status": 1,
+                    "amount": saved["amount"],
+                    "orderId": saved.get("orderId"),
+                    "trackId": track_id,
+                    "paidAt": "now",
+                },
+            )
         return httpx.Response(200, json={"result": 500})
 
 
@@ -142,6 +160,11 @@ async def test_verify_and_provision_full_flow(mock_panel, mock_zibal):
 
         err = await svc.fulfill_paid_payment(session, result["payment"])
         assert err is None
+        # تکرار callback/verify نباید client یا credit دوم بسازد.
+        repeated = await svc.verify_payment(session, 987654321)
+        assert repeated["already"] is True
+        assert await svc.fulfill_paid_payment(session, repeated["payment"]) is None
+        assert payment_page_url(987654321) == "https://gateway.zibal.ir/start/987654321"
 
         order = await session.get(Order, result["payment"].order_id)
         assert order.status == "delivered"
