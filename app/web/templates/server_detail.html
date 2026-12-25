@@ -4,7 +4,10 @@
 <h4 class="mb-4">🖥 {{ server.name }}</h4>
 
 {% if error %}
-<div class="alert alert-danger">اتصال به پنل ناموفق: {{ error }}<br><small>آدرس پنل، نام کاربری، رمز و تنظیم SSL را بررسی کنید.</small></div>
+<div class="alert alert-danger">
+  اتصال به پنل ناموفق: {{ error }}<br>
+  <small>راهنما: آدرس پنل باید همان آدرس ورود شما باشد (با پورت و مسیر کامل)، نام کاربری/رمز درست باشد و اگر SSL پنل معتبر است گزینه «بررسی SSL پنل» را روشن کنید.</small>
+</div>
 {% elif inbounds is not none %}
 <div class="alert alert-success">اتصال موفق بود — {{ inbounds | length }} اینباند پیدا شد.</div>
 {% endif %}
