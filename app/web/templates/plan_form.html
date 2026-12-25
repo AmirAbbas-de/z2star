@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}{{ 'ویرایش پلن' if plan else 'پلن جدید' }}{% endblock %}
+{% block content %}
+<h4 class="mb-4">{{ '✏️ ویرایش پلن' if plan else '🏷 پلن جدید' }}</h4>
+{% if not servers %}
+<div class="alert alert-warning">اول یک <a href="/servers/new">سرور 3x-ui</a> اضافه کنید؛ پلن باید به یک سرور و اینباند وصل شود.</div>
+{% endif %}
+<div class="card">
+  <div class="card-body">
+    <form method="post" action="{{ '/plans/' ~ plan.id if plan else '/plans/new' }}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <div class="row g-3">
+        <div class="col-md-6">
+          <label class="form-label">نام پلن *</label>
+          <input name="name" class="form-control" required value="{{ plan.name if plan else '' }}" placeholder="مثلا: ماهانه ۵۰ گیگ">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label">قیمت (تومان) *</label>
+          <input name="price" type="number" min="0" class="form-control" required value="{{ plan.price if plan else '' }}">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label">مدت اعتبار (روز) *</label>
+          <input name="duration_days" type="number" min="1" class="form-control" required value="{{ plan.duration_days if plan else 30 }}">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label">حجم (گیگابایت) — 0 = نامحدود</label>
+          <input name="traffic_gb" type="number" min="0" class="form-control" value="{{ plan.traffic_gb if plan else 10 }}">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label">تعداد دستگاه — 0 = نامحدود</label>
+          <input name="limit_ip" type="number" min="0" class="form-control" value="{{ plan.limit_ip if plan else 2 }}">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label">ترتیب نمایش</label>
+          <input name="sort_order" type="number" class="form-control" value="{{ plan.sort_order if plan else 0 }}">
+        </div>
+        <div class="col-md-3 d-flex align-items-end">
+          <div class="form-check form-switch">
+            <input name="is_active" class="form-check-input" type="checkbox" id="isActive" {{ 'checked' if not plan or plan.is_active }}>
+            <label class="form-check-label" for="isActive">فعال باشد</label>
+          </div>
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">سرور *</label>
+          <select name="server_id" id="serverSelect" class="form-select" required>
+            <option value="">— انتخاب سرور —</option>
+            {% for s in servers %}
+            <option value="{{ s.id }}" {{ 'selected' if plan and plan.server_id == s.id }}>{{ s.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">اینباند *</label>
+          <select name="inbound_id" id="inboundSelect" class="form-select" required>
+            <option value="">— اول سرور را انتخاب کنید —</option>
+            {% if plan %}
+            <option value="{{ plan.inbound_id }}" selected>اینباند فعلی: {{ plan.inbound_id }}</option>
+            {% endif %}
+          </select>
+          <div class="form-text">لیست اینباندها از پنل 3x-ui خوانده می‌شود.</div>
+        </div>
+        <div class="col-12">
+          <label class="form-label">توضیحات (نمایش به کاربر در بات)</label>
+          <textarea name="description" class="form-control" rows="2">{{ plan.description if plan else '' }}</textarea>
+        </div>
+      </div>
+      <div class="mt-4">
+        <button class="btn btn-primary">💾 ذخیره</button>
+        <a href="/plans" class="btn btn-outline-secondary">بازگشت</a>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const serverSelect = document.getElementById('serverSelect');
+const inboundSelect = document.getElementById('inboundSelect');
+serverSelect.addEventListener('change', async () => {
+  const sid = serverSelect.value;
+  inboundSelect.innerHTML = '<option value="">— در حال دریافت… —</option>';
+  if (!sid) { inboundSelect.innerHTML = '<option value="">— اول سرور را انتخاب کنید —</option>'; return; }
+  try {
+    const res = await fetch(`/servers/${sid}/inbounds`);
+    const data = await res.json();
+    if (!data.ok) { inboundSelect.innerHTML = `<option value="">خطا: ${data.message}</option>`; return; }
+    let html = '<option value="">— انتخاب اینباند —</option>';
+    for (const i of data.inbounds) {
+      html += `<option value="${i.id}">${i.remark} (${i.protocol}:${i.port})</option>`;
+    }
+    inboundSelect.innerHTML = html;
+  } catch (e) {
+    inboundSelect.innerHTML = '<option value="">خطا در ارتباط</option>';
+  }
+});
+</script>
+{% endblock %}

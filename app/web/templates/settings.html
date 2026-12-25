@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}تنظیمات{% endblock %}
+{% block content %}
+<h4 class="mb-4">⚙️ تنظیمات</h4>
+<form method="post" action="/settings">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <div class="row g-4">
+    <div class="col-md-6">
+      <div class="card h-100">
+        <div class="card-header">🏪 فروشگاه</div>
+        <div class="card-body">
+          <div class="mb-3">
+            <label class="form-label">نام فروشگاه</label>
+            <input name="shop_name" class="form-control" value="{{ values.shop_name }}">
+          </div>
+          <div class="mb-3">
+            <label class="form-label">پیام خوش‌آمد سفارشی</label>
+            <textarea name="welcome_message" class="form-control" rows="3" placeholder="خالی = پیام پیش‌فرض">{{ values.welcome_message }}</textarea>
+          </div>
+          <div class="mb-3">
+            <label class="form-label">یوزرنیم پشتیبانی (بدون @)</label>
+            <input name="support_username" class="form-control" dir="ltr" value="{{ values.support_username }}">
+          </div>
+          <div class="mb-1">
+            <label class="form-label">درصد پورسانت معرفی دوستان</label>
+            <input name="referral_percent" type="number" min="0" max="100" class="form-control" value="{{ values.referral_percent }}">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-md-6">
+      <div class="card h-100">
+        <div class="card-header">💳 درگاه زیبال</div>
+        <div class="card-body">
+          <div class="mb-3">
+            <label class="form-label">مرچنت کد زیبال</label>
+            <input name="zibal_merchant" class="form-control" dir="ltr" value="{{ values.zibal_merchant }}">
+            <div class="form-text">مرچنت <b>zibal</b> یعنی حالت آزمایشی (سندباکس).</div>
+          </div>
+          <div class="form-check form-switch mb-3">
+            <input name="zibal_test_mode" class="form-check-input" type="checkbox" id="testMode" {{ 'checked' if values.zibal_test_mode == '1' }}>
+            <label class="form-check-label" for="testMode">حالت آزمایشی (پرداخت واقعی انجام نمی‌شود)</label>
+          </div>
+          <div class="mb-1">
+            <label class="form-label">حداقل مبلغ شارژ کیف پول (تومان)</label>
+            <input name="min_topup" type="number" min="1000" class="form-control" value="{{ values.min_topup }}">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-12">
+      <div class="alert alert-info mb-0">
+        <b>آدرس کال‌بک زیبال</b> (در پنل زیبال یا با متغیر BASE_URL تنظیم می‌شود):
+        <code dir="ltr">{{ base_url }}/payment/callback</code>
+        <hr class="my-2">
+        این آدرس باید با HTTPS در دسترس باشد تا کاربر بعد از پرداخت به آن منتقل شود.
+      </div>
+    </div>
+  </div>
+  <div class="mt-4">
+    <button class="btn btn-primary">💾 ذخیره تنظیمات</button>
+  </div>
+</form>
+{% endblock %}

@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}داشبورد{% endblock %}
+{% block content %}
+<h4 class="mb-4">📊 داشبورد</h4>
+
+<div class="row g-3 mb-4">
+  <div class="col-md-3 col-6">
+    <div class="card stat-card">
+      <div class="card-body">
+        <div class="stat-label">فروش امروز</div>
+        <div class="stat-value">{{ rev_today | money }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3 col-6">
+    <div class="card stat-card">
+      <div class="card-body">
+        <div class="stat-label">فروش ۷ روز</div>
+        <div class="stat-value">{{ rev_week | money }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3 col-6">
+    <div class="card stat-card">
+      <div class="card-body">
+        <div class="stat-label">فروش ۳۰ روز</div>
+        <div class="stat-value">{{ rev_month | money }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3 col-6">
+    <div class="card stat-card">
+      <div class="card-body">
+        <div class="stat-label">کاربران ربات</div>
+        <div class="stat-value">{{ users_count }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3 col-6">
+    <div class="card stat-card">
+      <div class="card-body">
+        <div class="stat-label">اشتراک‌های فعال</div>
+        <div class="stat-value">{{ active_subs }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-3 col-6">
+    <div class="card stat-card">
+      <div class="card-body">
+        <div class="stat-label">سفارش در انتظار پرداخت</div>
+        <div class="stat-value">{{ pending_orders }}</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-body">
+    <h6 class="card-title mb-3">فروش ۱۴ روز اخیر (تومان)</h6>
+    <canvas id="salesChart" height="90"></canvas>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">آخرین سفارش‌ها</div>
+  <div class="table-responsive">
+    <table class="table table-hover align-middle mb-0">
+      <thead>
+        <tr><th>#</th><th>کاربر</th><th>پلن</th><th>مبلغ</th><th>وضعیت</th><th>زمان</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for o in recent %}
+        <tr>
+          <td>{{ o.id }}</td>
+          <td>{{ o.user.first_name or '' }} {% if o.user.username %}<span class="text-muted">@{{ o.user.username }}</span>{% endif %}</td>
+          <td>{{ o.plan.name if o.plan else '—' }}</td>
+          <td>{{ o.amount | money }}</td>
+          <td>{{ {'pending':'⏳ در انتظار','paid':'✅ پرداخت شده','delivered':'🟢 فعال','disabled':'⛔️ غیرفعال','failed':'⚠️ خطا','canceled':'🚫 لغو'}.get(o.status, o.status) }}</td>
+          <td class="text-muted">{{ o.created_at | fdate }}</td>
+          <td><a class="btn btn-sm btn-outline-primary" href="/orders/{{ o.id }}">جزئیات</a></td>
+        </tr>
+        {% endfor %}
+        {% if not recent %}<tr><td colspan="7" class="text-center text-muted py-4">هنوز سفارشی ثبت نشده است</td></tr>{% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script>
+new Chart(document.getElementById('salesChart'), {
+  type: 'line',
+  data: {
+    labels: {{ chart_labels | tojson }},
+    datasets: [{
+      label: 'فروش روزانه (تومان)',
+      data: {{ chart_values | tojson }},
+      borderColor: '#0d6efd',
+      backgroundColor: 'rgba(13,110,253,.12)',
+      fill: true,
+      tension: .35
+    }]
+  },
+  options: { plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true } } }
+});
+</script>
+{% endblock %}

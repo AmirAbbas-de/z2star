@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}ورود{% endblock %}
+{% block guest %}
+<div class="card shadow-sm">
+  <div class="card-body p-4">
+    <h4 class="mb-3 text-center">🔐 ورود به پنل مدیریت</h4>
+    <form method="post" action="/login">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <div class="mb-3">
+        <label class="form-label">نام کاربری</label>
+        <input name="username" class="form-control" required autofocus>
+      </div>
+      <div class="mb-3">
+        <label class="form-label">رمز عبور</label>
+        <input name="password" type="password" class="form-control" required>
+      </div>
+      <button class="btn btn-primary w-100">ورود</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

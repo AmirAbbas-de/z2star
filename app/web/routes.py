@@ -1,0 +1,811 @@
+"""روت‌های پنل مدیریت وب."""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import timedelta
+
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+from sqlalchemy import func, select
+from sqlalchemy.orm import selectinload
+
+from app import texts
+from app.config import (
+    fmt_date,
+    fmt_money,
+    local_day_start_utc,
+    now_utc,
+    settings,
+)
+from app.database import get_session
+from app.models import (
+    DEFAULT_SETTINGS,
+    Order,
+    Payment,
+    Plan,
+    Server,
+    User,
+    get_setting,
+    set_setting,
+)
+from app.services import payments as svc
+from app.services.xui import XUIError, XUIPanel
+from app.web.auth import checked_form, ensure_csrf, is_logged_in, login_redirect
+
+log = logging.getLogger(__name__)
+
+router = APIRouter()
+templates = Jinja2Templates(directory="app/web/templates")
+templates.env.filters["money"] = fmt_money
+templates.env.filters["fdate"] = fmt_date
+
+PROTECTED_PREFIXES = (
+    "",
+    "plans",
+    "servers",
+    "users",
+    "orders",
+    "payments",
+    "broadcast",
+    "settings",
+)
+
+
+def is_protected(path: str) -> bool:
+    if path == "/payment/callback" or path.startswith("/payment/callback/"):
+        return False
+    if path == "/":
+        return True
+    for prefix in PROTECTED_PREFIXES:
+        if prefix and (path == f"/{prefix}" or path.startswith(f"/{prefix}/")):
+            return True
+    return False
+
+
+async def auth_middleware(request: Request, call_next):
+    if is_protected(request.url.path) and not is_logged_in(request):
+        return login_redirect(request)
+    return await call_next(request)
+
+
+def flash(request: Request, message: str, kind: str = "success") -> None:
+    store = request.session.setdefault("flash", [])
+    store.append({"kind": kind, "text": message})
+
+
+async def render(request: Request, name: str, status_code: int = 200, **ctx):
+    csrf = ensure_csrf(request)
+    flashes = request.session.pop("flash", [])
+    async with get_session() as session:
+        shop = await get_setting(session, "shop_name", texts.DEFAULT_SHOP)
+    ctx.setdefault("path", request.url.path)
+    ctx.setdefault("flash", flashes)
+    ctx.setdefault("csrf", csrf)
+    ctx.setdefault("shop", shop)
+    return templates.TemplateResponse(request=request, name=name, context=ctx, status_code=status_code)
+
+
+# ==================== احراز هویت ====================
+
+@router.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request):
+    if is_logged_in(request):
+        return RedirectResponse("/", status_code=303)
+    return await render(request, "login.html")
+
+
+@router.post("/login")
+async def login_submit(request: Request):
+    form = await checked_form(request)
+    username = str(form.get("username", "")).strip()
+    password = str(form.get("password", ""))
+    if username == settings.admin_username and password == settings.admin_password:
+        request.session["admin"] = True
+        return RedirectResponse("/", status_code=303)
+    flash(request, "نام کاربری یا رمز عبور اشتباه است", "danger")
+    return RedirectResponse("/login", status_code=303)
+
+
+@router.post("/logout")
+async def logout(request: Request):
+    try:
+        await checked_form(request)
+    except Exception:
+        pass
+    request.session.clear()
+    return RedirectResponse("/login", status_code=303)
+
+
+# ==================== داشبورد ====================
+
+@router.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request):
+    now = now_utc()
+    today = local_day_start_utc()
+    week_ago = today - timedelta(days=6)
+    month_ago = today - timedelta(days=29)
+
+    async with get_session() as session:
+        users_count = (await session.execute(select(func.count(User.id)))).scalar_one()
+        sold_statuses = ("paid", "delivered", "failed")
+
+        rev_today = (
+            await session.execute(
+                select(func.coalesce(func.sum(Order.amount), 0)).where(
+                    Order.status.in_(sold_statuses), Order.paid_at >= today
+                )
+            )
+        ).scalar_one()
+        rev_week = (
+            await session.execute(
+                select(func.coalesce(func.sum(Order.amount), 0)).where(
+                    Order.status.in_(sold_statuses), Order.paid_at >= week_ago
+                )
+            )
+        ).scalar_one()
+        rev_month = (
+            await session.execute(
+                select(func.coalesce(func.sum(Order.amount), 0)).where(
+                    Order.status.in_(sold_statuses), Order.paid_at >= month_ago
+                )
+            )
+        ).scalar_one()
+        pending_orders = (
+            await session.execute(select(func.count(Order.id)).where(Order.status == "pending"))
+        ).scalar_one()
+        active_subs = (
+            await session.execute(
+                select(func.count(Order.id)).where(Order.status == "delivered", Order.expires_at > now)
+            )
+        ).scalar_one()
+
+        recent = (
+            await session.execute(
+                select(Order)
+                .options(selectinload(Order.user), selectinload(Order.plan))
+                .order_by(Order.created_at.desc())
+                .limit(8)
+            )
+        ).scalars().all()
+
+        # نمودار ۱۴ روز اخیر
+        chart_start = today - timedelta(days=13)
+        rows = (
+            await session.execute(
+                select(Order.paid_at, Order.amount).where(
+                    Order.status.in_(sold_statuses),
+                    Order.paid_at != None,  # noqa: E711
+                    Order.paid_at >= chart_start,
+                )
+            )
+        ).all()
+        daily: dict[str, int] = {}
+        for paid_at, amount in rows:
+            from app.config import to_local
+
+            key = to_local(paid_at).strftime("%Y-%m-%d")
+            daily[key] = daily.get(key, 0) + int(amount)
+        from app.config import TZ
+
+        from datetime import timezone
+
+        now_local = now.replace(tzinfo=timezone.utc).astimezone(TZ)
+        labels = [(now_local - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(13, -1, -1)]
+        values = [daily.get(l, 0) for l in labels]
+
+    ctx = {
+        "page": "dashboard",
+        "users_count": users_count,
+        "rev_today": rev_today,
+        "rev_week": rev_week,
+        "rev_month": rev_month,
+        "pending_orders": pending_orders,
+        "active_subs": active_subs,
+        "recent": recent,
+        "chart_labels": labels,
+        "chart_values": values,
+    }
+    return await render(request, "dashboard.html", **ctx)
+
+
+# ==================== پلن‌ها ====================
+
+@router.get("/plans", response_class=HTMLResponse)
+async def plans_page(request: Request):
+    async with get_session() as session:
+        plans = (
+            await session.execute(select(Plan).options(selectinload(Plan.server)).order_by(Plan.sort_order, Plan.id))
+        ).scalars().all()
+        order_counts = dict(
+            (await session.execute(select(Order.plan_id, func.count(Order.id)).group_by(Order.plan_id))).all()
+        )
+    return await render(request, "plans.html", page="plans", plans=plans, order_counts=order_counts)
+
+
+@router.get("/plans/new", response_class=HTMLResponse)
+async def plan_new_page(request: Request):
+    async with get_session() as session:
+        servers = (await session.execute(select(Server).where(Server.is_active == True))).scalars().all()  # noqa: E712
+    return await render(request, "plan_form.html", page="plans", plan=None, servers=servers)
+
+
+@router.post("/plans/new")
+async def plan_new_submit(request: Request):
+    form = await checked_form(request)
+    async with get_session() as session:
+        plan = Plan(
+            name=str(form.get("name", "")).strip() or "پلن بدون نام",
+            description=str(form.get("description", "")).strip() or None,
+            price=int(form.get("price") or 0),
+            duration_days=int(form.get("duration_days") or 30),
+            traffic_gb=int(form.get("traffic_gb") or 0),
+            server_id=int(form.get("server_id") or 0),
+            inbound_id=int(form.get("inbound_id") or 0),
+            limit_ip=int(form.get("limit_ip") or 0),
+            is_active=form.get("is_active") == "on",
+            sort_order=int(form.get("sort_order") or 0),
+        )
+        session.add(plan)
+        await session.commit()
+    flash(request, "پلن ساخته شد")
+    return RedirectResponse("/plans", status_code=303)
+
+
+@router.get("/plans/{plan_id}", response_class=HTMLResponse)
+async def plan_edit_page(request: Request, plan_id: int):
+    async with get_session() as session:
+        plan = await session.get(Plan, plan_id)
+        servers = (await session.execute(select(Server).where(Server.is_active == True))).scalars().all()  # noqa: E712
+    if plan is None:
+        flash(request, "پلن یافت نشد", "danger")
+        return RedirectResponse("/plans", status_code=303)
+    return await render(request, "plan_form.html", page="plans", plan=plan, servers=servers)
+
+
+@router.post("/plans/{plan_id}")
+async def plan_edit_submit(request: Request, plan_id: int):
+    form = await checked_form(request)
+    async with get_session() as session:
+        plan = await session.get(Plan, plan_id)
+        if plan is None:
+            flash(request, "پلن یافت نشد", "danger")
+            return RedirectResponse("/plans", status_code=303)
+        plan.name = str(form.get("name", "")).strip() or plan.name
+        plan.description = str(form.get("description", "")).strip() or None
+        plan.price = int(form.get("price") or 0)
+        plan.duration_days = int(form.get("duration_days") or 30)
+        plan.traffic_gb = int(form.get("traffic_gb") or 0)
+        plan.server_id = int(form.get("server_id") or plan.server_id)
+        plan.inbound_id = int(form.get("inbound_id") or plan.inbound_id)
+        plan.limit_ip = int(form.get("limit_ip") or 0)
+        plan.is_active = form.get("is_active") == "on"
+        plan.sort_order = int(form.get("sort_order") or 0)
+        await session.commit()
+    flash(request, "پلن ویرایش شد")
+    return RedirectResponse("/plans", status_code=303)
+
+
+@router.post("/plans/{plan_id}/delete")
+async def plan_delete(request: Request, plan_id: int):
+    form = await checked_form(request)
+    async with get_session() as session:
+        plan = await session.get(Plan, plan_id)
+        if plan is None:
+            flash(request, "پلن یافت نشد", "danger")
+            return RedirectResponse("/plans", status_code=303)
+        used = (
+            await session.execute(select(func.count(Order.id)).where(Order.plan_id == plan_id))
+        ).scalar_one()
+        if used:
+            flash(request, f"این پلن {used} سفارش دارد و قابل حذف نیست؛ فقط غیرفعالش کنید", "warning")
+        else:
+            await session.delete(plan)
+            flash(request, "پلن حذف شد")
+        await session.commit()
+    return RedirectResponse("/plans", status_code=303)
+
+
+# ==================== سرورها (3x-ui) ====================
+
+@router.get("/servers", response_class=HTMLResponse)
+async def servers_page(request: Request):
+    async with get_session() as session:
+        servers = (await session.execute(select(Server).order_by(Server.id))).scalars().all()
+        plan_counts = dict(
+            (await session.execute(select(Plan.server_id, func.count(Plan.id)).group_by(Plan.server_id))).all()
+        )
+    return await render(request, "servers.html", page="servers", servers=servers, plan_counts=plan_counts)
+
+
+@router.get("/servers/new", response_class=HTMLResponse)
+async def server_new_page(request: Request):
+    return await render(request, "server_form.html", page="servers", server=None)
+
+
+@router.post("/servers/new")
+async def server_new_submit(request: Request):
+    form = await checked_form(request)
+    server = Server(
+        name=str(form.get("name", "")).strip() or "سرور جدید",
+        base_url=str(form.get("base_url", "")).strip().rstrip("/"),
+        username=str(form.get("username", "")).strip(),
+        password=str(form.get("password", "")),
+        public_address=str(form.get("public_address", "")).strip() or None,
+        sub_base_url=str(form.get("sub_base_url", "")).strip().rstrip("/") or None,
+        verify_ssl=form.get("verify_ssl") == "on",
+        is_active=form.get("is_active") == "on",
+    )
+    async with get_session() as session:
+        session.add(server)
+        await session.commit()
+    flash(request, "سرور اضافه شد")
+    return RedirectResponse("/servers", status_code=303)
+
+
+@router.get("/servers/{server_id}", response_class=HTMLResponse)
+async def server_detail(request: Request, server_id: int):
+    async with get_session() as session:
+        server = await session.get(Server, server_id)
+    if server is None:
+        flash(request, "سرور یافت نشد", "danger")
+        return RedirectResponse("/servers", status_code=303)
+
+    inbounds = None
+    error = None
+    try:
+        panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+        try:
+            inbounds = await asyncio.wait_for(panel.get_inbounds(), timeout=20)
+        finally:
+            await panel.close()
+    except XUIError as e:
+        error = str(e)
+    except Exception as e:
+        error = f"ارتباط با پنل برقرار نشد ({e.__class__.__name__})"
+
+    inbound_summaries = []
+    if inbounds:
+        for i in inbounds:
+            import json as _json
+
+            try:
+                clients = _json.loads(i.get("settings") or "{}").get("clients") or []
+            except (TypeError, ValueError):
+                clients = []
+            inbound_summaries.append(
+                {
+                    "id": i.get("id"),
+                    "remark": i.get("remark"),
+                    "protocol": i.get("protocol"),
+                    "port": i.get("port"),
+                    "clients": len(clients),
+                }
+            )
+    return await render(
+        request,
+        "server_detail.html",
+        page="servers",
+        server=server,
+        inbounds=inbound_summaries,
+        error=error,
+    )
+
+
+@router.post("/servers/{server_id}")
+async def server_edit_submit(request: Request, server_id: int):
+    form = await checked_form(request)
+    async with get_session() as session:
+        server = await session.get(Server, server_id)
+        if server is None:
+            flash(request, "سرور یافت نشد", "danger")
+            return RedirectResponse("/servers", status_code=303)
+        server.name = str(form.get("name", "")).strip() or server.name
+        server.base_url = str(form.get("base_url", "")).strip().rstrip("/") or server.base_url
+        server.username = str(form.get("username", "")).strip() or server.username
+        password = str(form.get("password", ""))
+        if password:
+            server.password = password
+        server.public_address = str(form.get("public_address", "")).strip() or None
+        server.sub_base_url = str(form.get("sub_base_url", "")).strip().rstrip("/") or None
+        server.verify_ssl = form.get("verify_ssl") == "on"
+        server.is_active = form.get("is_active") == "on"
+        await session.commit()
+    flash(request, "سرور ویرایش شد")
+    return RedirectResponse(f"/servers/{server_id}", status_code=303)
+
+
+@router.post("/servers/{server_id}/delete")
+async def server_delete(request: Request, server_id: int):
+    form = await checked_form(request)
+    async with get_session() as session:
+        server = await session.get(Server, server_id)
+        if server is None:
+            flash(request, "سرور یافت نشد", "danger")
+            return RedirectResponse("/servers", status_code=303)
+        used = (
+            await session.execute(select(func.count(Plan.id)).where(Plan.server_id == server_id))
+        ).scalar_one()
+        if used:
+            flash(request, f"روی این سرور {used} پلن تعریف شده؛ اول پلن‌ها را حذف یا منتقل کنید", "warning")
+        else:
+            await session.delete(server)
+            flash(request, "سرور حذف شد")
+        await session.commit()
+    return RedirectResponse("/servers", status_code=303)
+
+
+@router.get("/servers/{server_id}/inbounds")
+async def server_inbounds_json(request: Request, server_id: int):
+    if not is_logged_in(request):
+        return JSONResponse({"ok": False, "message": "unauthorized"}, status_code=401)
+    async with get_session() as session:
+        server = await session.get(Server, server_id)
+    if server is None:
+        return JSONResponse({"ok": False, "message": "سرور یافت نشد"}, status_code=404)
+    try:
+        panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+        try:
+            inbounds = await asyncio.wait_for(panel.get_inbounds(), timeout=15)
+        finally:
+            await panel.close()
+    except Exception as e:
+        return JSONResponse({"ok": False, "message": str(e)}, status_code=502)
+    return JSONResponse(
+        {
+            "ok": True,
+            "inbounds": [
+                {"id": i.get("id"), "remark": i.get("remark"), "protocol": i.get("protocol"), "port": i.get("port")}
+                for i in inbounds
+            ],
+        }
+    )
+
+
+# ==================== کاربران ====================
+
+@router.get("/users", response_class=HTMLResponse)
+async def users_page(request: Request, q: str = ""):
+    query = q.strip()
+    stmt = select(User).order_by(User.created_at.desc()).limit(200)
+    if query:
+        if query.isdigit():
+            stmt = stmt.where(User.id == int(query))
+        else:
+            like = f"%{query}%"
+            stmt = stmt.where(User.username.ilike(like) | User.first_name.ilike(like))
+    async with get_session() as session:
+        users = (await session.execute(stmt)).scalars().all()
+    return await render(request, "users.html", page="users", users=users, q=query)
+
+
+@router.get("/users/{user_id}", response_class=HTMLResponse)
+async def user_detail(request: Request, user_id: int):
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        if user is None:
+            flash(request, "کاربر یافت نشد", "danger")
+            return RedirectResponse("/users", status_code=303)
+        orders = (
+            await session.execute(
+                select(Order).where(Order.user_id == user_id).options(selectinload(Order.plan)).order_by(Order.created_at.desc())
+            )
+        ).scalars().all()
+        payments = (
+            await session.execute(select(Payment).where(Payment.user_id == user_id).order_by(Payment.created_at.desc()))
+        ).scalars().all()
+        invited = (await session.execute(select(func.count(User.id)).where(User.referred_by_id == user_id))).scalar_one()
+    return await render(request, "user_detail.html", page="users", user=user, orders=orders, payments=payments, invited=invited)
+
+
+@router.post("/users/{user_id}/balance")
+async def user_balance(request: Request, user_id: int):
+    form = await checked_form(request)
+    amount = int(form.get("amount") or 0)
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        if user is None:
+            flash(request, "کاربر یافت نشد", "danger")
+            return RedirectResponse("/users", status_code=303)
+        user.balance = max(0, user.balance + amount)
+        await session.commit()
+    flash(request, f"موجودی کاربر به {user.balance:,} تومان تغییر کرد")
+    return RedirectResponse(f"/users/{user_id}", status_code=303)
+
+
+@router.post("/users/{user_id}/ban")
+async def user_ban(request: Request, user_id: int):
+    await checked_form(request)
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        if user:
+            user.is_banned = not user.is_banned
+            await session.commit()
+    flash(request, "وضعیت بن کاربر تغییر کرد")
+    return RedirectResponse(f"/users/{user_id}", status_code=303)
+
+
+@router.post("/users/{user_id}/admin")
+async def user_admin(request: Request, user_id: int):
+    await checked_form(request)
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        if user:
+            user.is_admin = not user.is_admin
+            await session.commit()
+    flash(request, "دسترسی ادمین کاربر تغییر کرد")
+    return RedirectResponse(f"/users/{user_id}", status_code=303)
+
+
+@router.post("/users/{user_id}/message")
+async def user_message(request: Request, user_id: int):
+    form = await checked_form(request)
+    text = str(form.get("text", "")).strip()
+    if text:
+        sent = await svc.send_to_user(user_id, "📨 <b>پیام از پشتیبانی:</b>\n\n" + text)
+        flash(request, "پیام ارسال شد" if sent else "ارسال نشد (بات فعال نیست یا کاربر ربات را بلاک کرده)", "success" if sent else "warning")
+    return RedirectResponse(f"/users/{user_id}", status_code=303)
+
+
+# ==================== سفارش‌ها ====================
+
+@router.get("/orders", response_class=HTMLResponse)
+async def orders_page(request: Request, status: str = ""):
+    stmt = select(Order).options(selectinload(Order.user), selectinload(Order.plan)).order_by(Order.created_at.desc()).limit(300)
+    if status:
+        stmt = stmt.where(Order.status == status)
+    async with get_session() as session:
+        orders = (await session.execute(stmt)).scalars().all()
+    return await render(request, "orders.html", page="orders", orders=orders, status=status)
+
+
+@router.get("/orders/{order_id}", response_class=HTMLResponse)
+async def order_detail(request: Request, order_id: int):
+    async with get_session() as session:
+        order = (
+            await session.execute(
+                select(Order)
+                .where(Order.id == order_id)
+                .options(selectinload(Order.user), selectinload(Order.plan).selectinload(Plan.server))
+            )
+        ).scalar_one_or_none()
+    if order is None:
+        flash(request, "سفارش یافت نشد", "danger")
+        return RedirectResponse("/orders", status_code=303)
+    return await render(request, "order_detail.html", page="orders", order=order)
+
+
+@router.post("/orders/{order_id}/resend")
+async def order_resend(request: Request, order_id: int):
+    await checked_form(request)
+    async with get_session() as session:
+        order = (
+            await session.execute(
+                select(Order).where(Order.id == order_id).options(selectinload(Order.plan))
+            )
+        ).scalar_one_or_none()
+        if order is None or order.status != "delivered":
+            flash(request, "سفارش فعال نیست", "danger")
+            return RedirectResponse(f"/orders/{order_id}", status_code=303)
+        try:
+            result = await svc.order_configs_live(session, order)
+        except XUIError as e:
+            flash(request, f"خطا: {e}", "danger")
+            return RedirectResponse(f"/orders/{order_id}", status_code=303)
+        plan = order.plan
+        sent = await svc.send_to_user(
+            order.user_id, texts.configs_text(plan.name, result.get("sub_link"), result.get("links") or [])
+        )
+    flash(request, "کانفیگ‌ها دوباره برای کاربر ارسال شد" if sent else "ارسال نشد (بات غیرفعال است)")
+    return RedirectResponse(f"/orders/{order_id}", status_code=303)
+
+
+@router.post("/orders/{order_id}/reset-traffic")
+async def order_reset_traffic(request: Request, order_id: int):
+    await checked_form(request)
+    async with get_session() as session:
+        order = (await session.execute(select(Order).where(Order.id == order_id))).scalar_one_or_none()
+        if order is None:
+            flash(request, "سفارش یافت نشد", "danger")
+            return RedirectResponse("/orders", status_code=303)
+        try:
+            await svc.admin_reset_traffic(session, order)
+            flash(request, "ترافیک کاربر صفر شد")
+        except XUIError as e:
+            flash(request, f"خطا: {e}", "danger")
+    return RedirectResponse(f"/orders/{order_id}", status_code=303)
+
+
+@router.post("/orders/{order_id}/toggle")
+async def order_toggle(request: Request, order_id: int):
+    await checked_form(request)
+    async with get_session() as session:
+        order = (await session.execute(select(Order).where(Order.id == order_id))).scalar_one_or_none()
+        if order is None:
+            flash(request, "سفارش یافت نشد", "danger")
+            return RedirectResponse("/orders", status_code=303)
+        enable = order.status == "disabled"
+        try:
+            await svc.admin_toggle_client(session, order, enable=enable)
+            order.status = "delivered" if enable else "delivered_disabled"
+            await session.commit()
+            flash(request, "اشتراک فعال شد" if enable else "اشتراک غیرفعال شد")
+        except XUIError as e:
+            flash(request, f"خطا: {e}", "danger")
+    return RedirectResponse(f"/orders/{order_id}", status_code=303)
+
+
+@router.post("/orders/{order_id}/cancel")
+async def order_cancel(request: Request, order_id: int):
+    await checked_form(request)
+    async with get_session() as session:
+        order = (await session.execute(select(Order).where(Order.id == order_id))).scalar_one_or_none()
+        if order is None:
+            flash(request, "سفارش یافت نشد", "danger")
+            return RedirectResponse("/orders", status_code=303)
+        try:
+            await svc.admin_delete_client(session, order)
+        except XUIError as e:
+            flash(request, f"خطا در حذف از پنل: {e}", "warning")
+        order.status = "canceled"
+        await session.commit()
+    flash(request, "سفارش لغو و کلاینت از پنل حذف شد")
+    return RedirectResponse(f"/orders/{order_id}", status_code=303)
+
+
+# ==================== پرداخت‌ها ====================
+
+@router.get("/payments", response_class=HTMLResponse)
+async def payments_page(request: Request, status: str = "", ptype: str = ""):
+    stmt = (
+        select(Payment, User.username, User.first_name)
+        .join(User, Payment.user_id == User.id)
+        .order_by(Payment.created_at.desc())
+        .limit(300)
+    )
+    if status:
+        stmt = stmt.where(Payment.status == status)
+    if ptype:
+        stmt = stmt.where(Payment.type == ptype)
+    async with get_session() as session:
+        rows = (await session.execute(stmt)).all()
+    payments = [{"p": r[0], "username": r[1], "first_name": r[2]} for r in rows]
+    return await render(request, "payments.html", page="payments", payments=payments, status=status, ptype=ptype)
+
+
+# ==================== پیام همگانی ====================
+
+_broadcast_state = {"running": False, "sent": 0, "failed": 0, "total": 0, "text": ""}
+
+
+async def _broadcast_task(text: str):
+    try:
+        from app.bot.runner import get_bot
+
+        bot = get_bot()
+        if bot is None:
+            _broadcast_state.update(running=False, done=True)
+            return
+        async with get_session() as session:
+            user_ids = (await session.execute(select(User.id).where(User.is_banned == False))).scalars().all()  # noqa: E712
+        _broadcast_state["total"] = len(user_ids)
+        for uid in user_ids:
+            try:
+                await bot.send_message(uid, text, disable_web_page_preview=True)
+                _broadcast_state["sent"] += 1
+            except Exception:
+                _broadcast_state["failed"] += 1
+            await asyncio.sleep(0.06)
+    finally:
+        _broadcast_state["running"] = False
+
+
+@router.get("/broadcast", response_class=HTMLResponse)
+async def broadcast_page(request: Request):
+    return await render(request, "broadcast.html", page="broadcast", bc=_broadcast_state)
+
+
+@router.post("/broadcast")
+async def broadcast_submit(request: Request):
+    form = await checked_form(request)
+    text = str(form.get("text", "")).strip()
+    if not text:
+        flash(request, "متن پیام خالی است", "danger")
+        return RedirectResponse("/broadcast", status_code=303)
+    if _broadcast_state["running"]:
+        flash(request, "یک ارسال همگانی در جریان است؛ صبر کنید", "warning")
+        return RedirectResponse("/broadcast", status_code=303)
+    _broadcast_state.update(running=True, sent=0, failed=0, total=0)
+    asyncio.create_task(_broadcast_task(text))
+    flash(request, "ارسال همگانی شروع شد؛ پیشرفت را از همین صفحه دنبال کنید", "info")
+    return RedirectResponse("/broadcast", status_code=303)
+
+
+@router.get("/broadcast/status")
+async def broadcast_status(request: Request):
+    if not is_logged_in(request):
+        return JSONResponse({"ok": False}, status_code=401)
+    return JSONResponse(_broadcast_state)
+
+
+# ==================== تنظیمات ====================
+
+SETTING_KEYS = list(DEFAULT_SETTINGS.keys())
+
+
+@router.get("/settings", response_class=HTMLResponse)
+async def settings_page(request: Request):
+    async with get_session() as session:
+        values = {k: await get_setting(session, k) for k in SETTING_KEYS}
+        base_url = settings.base_url
+    return await render(request, "settings.html", page="settings", values=values, base_url=base_url)
+
+
+@router.post("/settings")
+async def settings_submit(request: Request):
+    form = await checked_form(request)
+    async with get_session() as session:
+        for key in SETTING_KEYS:
+            if key == "zibal_test_mode":
+                value = "1" if form.get(key) == "on" else "0"
+            elif key in form:
+                value = str(form.get(key, "")).strip()
+            else:
+                continue
+            await set_setting(session, key, value)
+        await session.commit()
+    flash(request, "تنظیمات ذخیره شد")
+    return RedirectResponse("/settings", status_code=303)
+
+
+# ==================== کال‌بک زیبال (عمومی) ====================
+
+@router.get("/payment/callback", response_class=HTMLResponse)
+async def zibal_callback(request: Request):
+    from urllib.parse import parse_qs, urlparse
+
+    qs = parse_qs(urlparse(str(request.url)).query)
+    track_id_raw = (qs.get("trackId") or [""])[0]
+    ok = False
+    message = ""
+    plan_name = None
+    bot_username = ""
+    try:
+        if not track_id_raw.isdigit():
+            message = "پارامترهای کال‌بک نامعتبر است"
+        else:
+            async with get_session() as session:
+                bot_username = await get_setting(session, "bot_username", "")
+                result = await svc.verify_payment(session, int(track_id_raw))
+                if not result["ok"]:
+                    message = result.get("message") or "پرداخت تایید نشد"
+                else:
+                    payment = result["payment"]
+                    if result.get("already"):
+                        message = texts.PAYMENT_ALREADY
+                    elif payment.type == "topup":
+                        ok = True
+                        message = f"کیف پول شما به مبلغ {payment.amount:,} تومان شارژ شد ✅"
+                    else:
+                        err = await svc.fulfill_paid_payment(session, payment)
+                        if err:
+                            message = "پرداخت انجام شد اما فعال‌سازی اشتراک با خطا مواجه شد؛ پشتیبانی رسیدگی می‌کند ⚠️"
+                        else:
+                            ok = True
+                            order = await session.get(Order, payment.order_id) if payment.order_id else None
+                            if order is not None:
+                                plan = await session.get(Plan, order.plan_id)
+                                plan_name = plan.name if plan else None
+                            message = texts.payment_successful(plan_name)
+    except Exception as e:
+        log.exception("callback error")
+        message = f"خطا در پردازش پرداخت: {e}"
+
+    return await render(
+        request,
+        "callback_result.html",
+        ok=ok,
+        message=message,
+        bot_username=bot_username,
+    )

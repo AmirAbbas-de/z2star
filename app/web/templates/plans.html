@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}پلن‌ها{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <h4 class="mb-0">🏷 پلن‌ها</h4>
+  <a href="/plans/new" class="btn btn-primary">+ پلن جدید</a>
+</div>
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-hover align-middle mb-0">
+      <thead>
+        <tr><th>#</th><th>نام</th><th>قیمت</th><th>مدت</th><th>حجم</th><th>سرور / اینباند</th><th>دستگاه</th><th>سفارش‌ها</th><th>وضعیت</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for p in plans %}
+        <tr>
+          <td>{{ p.id }}</td>
+          <td><strong>{{ p.name }}</strong></td>
+          <td>{{ p.price | money }}</td>
+          <td>{{ p.duration_days }} روز</td>
+          <td>{{ p.traffic_gb if p.traffic_gb > 0 else 'نامحدود' }}{% if p.traffic_gb > 0 %} GB{% endif %}</td>
+          <td><small>{{ p.server.name if p.server else '؟' }} <span class="text-muted">/ اینباند {{ p.inbound_id }}</span></small></td>
+          <td>{{ p.limit_ip if p.limit_ip > 0 else 'نامحدود' }}</td>
+          <td>{{ order_counts.get(p.id, 0) }}</td>
+          <td>{% if p.is_active %}<span class="badge text-bg-success">فعال</span>{% else %}<span class="badge text-bg-secondary">غیرفعال</span>{% endif %}</td>
+          <td class="text-nowrap">
+            <a class="btn btn-sm btn-outline-primary" href="/plans/{{ p.id }}">ویرایش</a>
+            <form method="post" action="/plans/{{ p.id }}/delete" class="d-inline" onsubmit="return confirm('این پلن حذف شود؟')">
+              <input type="hidden" name="_csrf" value="{{ csrf }}">
+              <button class="btn btn-sm btn-outline-danger">حذف</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+        {% if not plans %}<tr><td colspan="10" class="text-center text-muted py-4">پلنی تعریف نشده است</td></tr>{% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
