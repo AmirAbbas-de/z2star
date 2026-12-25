@@ -118,3 +118,59 @@ def test_sub_link():
 def test_ms_to_utc_naive():
     dt = ms_to_utc_naive(1750000000000)
     assert dt.strftime("%Y-%m-%d %H:%M") == "2025-06-15 15:06"
+
+
+# ---------- پشتیبانی از پیشوند مسیر پنل (web base path) ----------
+
+import httpx  # noqa: E402
+
+from app.services.xui import XUIPanel  # noqa: E402
+
+
+class RecordingTransport(httpx.AsyncBaseTransport):
+    def __init__(self):
+        self.paths = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.paths.append(request.url.path)
+        if request.url.path.endswith("/login"):
+            return httpx.Response(200, json={"success": True}, headers={"set-cookie": "s=1"})
+        return httpx.Response(200, json={"success": True, "obj": []})
+
+
+@pytest.mark.asyncio
+async def test_base_path_prefix_is_kept():
+    """وقتی پنل روی مسیر سفارشی است، مسیر باید به همه API ها اضافه شود."""
+    transport = RecordingTransport()
+    panel = XUIPanel("https://host.example:33382/tz5qT4hdmSuFuWSjj1/", "admin", "pw", transport=transport)
+    try:
+        await panel.login()
+        inbounds = await panel.get_inbounds()
+        assert inbounds == []
+    finally:
+        await panel.close()
+    assert transport.paths[0] == "/tz5qT4hdmSuFuWSjj1/login"
+    assert transport.paths[1] == "/tz5qT4hdmSuFuWSjj1/panel/api/inbounds/list"
+
+
+@pytest.mark.asyncio
+async def test_no_base_path():
+    """آدرس معمولی بدون مسیر، مثل قبل کار می‌کند."""
+    transport = RecordingTransport()
+    panel = XUIPanel("https://panel.example.com:2053", "admin", "pw", transport=transport)
+    try:
+        await panel.login()
+        await panel.get_inbounds()
+    finally:
+        await panel.close()
+    assert transport.paths == ["/login", "/panel/api/inbounds/list"]
+
+
+@pytest.mark.asyncio
+async def test_scheme_is_added_when_missing():
+    transport = RecordingTransport()
+    panel = XUIPanel("panel.example.com:2053", "admin", "pw", transport=transport)
+    try:
+        assert panel.base_url == "https://panel.example.com:2053"
+    finally:
+        await panel.close()

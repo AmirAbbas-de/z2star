@@ -17,7 +17,7 @@ import secrets
 import time
 import uuid as uuidlib
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
@@ -49,7 +49,16 @@ class XUIPanel:
     ):
         if not base_url:
             raise XUIError("آدرس پنل تنظیم نشده است")
-        self.base_url = base_url.rstrip("/")
+        raw = base_url.strip()
+        if not raw.startswith(("http://", "https://")):
+            raw = "https://" + raw
+        raw = raw.rstrip("/")
+        parsed = urlparse(raw)
+        # اگر پنل روی وب‌پث سفارشی نصب شده (مثل https://host:port/abcdef/)،
+        # این پیشوند باید به همه مسیرهای API اضافه شود.
+        self.base_path = (parsed.path or "").rstrip("/")
+        self.base_url = f"{parsed.scheme}://{parsed.netloc}"
+        self.display_url = raw
         self.username = username
         self.password = password
         self._client = httpx.AsyncClient(
@@ -59,6 +68,10 @@ class XUIPanel:
             follow_redirects=True,
             transport=transport,
         )
+
+    def _p(self, path: str) -> str:
+        """افزودن پیشوند مسیر پنل به مسیر API."""
+        return f"{self.base_path}{path}"
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -73,26 +86,32 @@ class XUIPanel:
 
     async def login(self) -> dict:
         try:
-            resp = await self._client.post("/login", data={"username": self.username, "password": self.password})
+            resp = await self._client.post(self._p("/login"), data={"username": self.username, "password": self.password})
         except httpx.HTTPError as e:
             raise XUIError(f"ارتباط با پنل برقرار نشد ({e.__class__.__name__})") from e
         try:
             data = resp.json()
         except ValueError as e:
-            raise XUIError(f"پاسخ نامعتبر از پنل (HTTP {resp.status_code})") from e
+            raise XUIError(self._bad_response_error(resp.status_code)) from e
         if not data.get("success"):
             raise XUIError(f"ورود به پنل ناموفق بود: {data.get('msg') or 'نام کاربری یا رمز اشتباه است'}")
         return data
 
+    def _bad_response_error(self, status_code: int) -> str:
+        text = f"پاسخ نامعتبر از پنل (HTTP {status_code})"
+        if status_code in (404, 405):
+            text += " — آدرس پنل یا مسیر آن اشتباه است؛ همان آدرسی را وارد کنید که با آن وارد پنل می‌شوید (با پورت و مسیر)"
+        return text
+
     async def _request(self, method: str, path: str, *, relogin: bool = True, **kwargs) -> dict:
         try:
-            resp = await self._client.request(method, path, **kwargs)
+            resp = await self._client.request(method, self._p(path), **kwargs)
         except httpx.HTTPError as e:
             raise XUIError(f"ارتباط با پنل برقرار نشد ({e.__class__.__name__})") from e
         try:
             data = resp.json()
         except ValueError as e:
-            raise XUIError(f"پاسخ نامعتبر از پنل (HTTP {resp.status_code})") from e
+            raise XUIError(self._bad_response_error(resp.status_code)) from e
 
         if resp.status_code in (401, 403) and relogin:
             await self.login()
