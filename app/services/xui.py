@@ -1,13 +1,24 @@
 """کلاینت API پنل 3x-ui + سازنده کانفیگ‌ها (vmess / vless / trojan / ss).
 
-نکته‌ها:
-- ورود:  POST /login  (کوکی سشن 3x-ui)
-- لیست اینباند:  GET /panel/api/inbounds/list
-- افزودن کلاینت:  POST /panel/inbound/addClient   body: {"id": <inbound_id>, "settings": "<json string>"}
-- ویرایش کلاینت:  POST /panel/inbound/updateClient/<client_uuid>
-- حذف کلاینت:     POST /panel/inbound/delClient/<client_uuid>
-- ریست ترافیک:    POST /panel/inbounds/<inbound_id>/<email>/resetTraffic
-- ترافیک کلاینت:  GET  /panel/api/inbounds/getClientTraffics/<email>
+نکته‌های مهم این پیاده‌سازی:
+- احراز هویت **قبل از هر درخواست محافظت‌شده** انجام می‌شود (lazy، یک بار در هر instance).
+- سشن کوکی‌ها در همان httpx.AsyncClient نگه داشته می‌شود.
+- اگر نشست بین کار منقضی شود (401/403، پیام «Not logged in»، یا ریدایرکت به صفحه ورود/پاسخ HTML)،
+  یک بار دوباره لاگین و همان درخواست تکرار می‌شود — عملیات هنوز اجرا نشده، پس retry امن است.
+- خطاهای شبکه هرگز به‌صورت خودکار retry نمی‌شوند (عملیات غیر idempotent مثل addClient نباید دوباره زده شود).
+- آدرس پنل با هر شکلی (با/بدون مسیر نصب، با /login یا /panel اضافی) نرمال می‌شود تا سگمنت تکراری ساخته نشود.
+- TLS به‌صورت پیش‌فرض تایید می‌شود؛ فقط با پارامتر verify_ssl=False خاموش می‌گردد.
+- هیچ اعتبارنامه یا کوکی‌ای لاگ یا در پیام خطا قرار نمی‌گیرد.
+
+مسیرهای API مطابق 3x-ui (MHSanaei):
+- ورود:  POST {base}/login
+- لیست اینباند:  GET {base}/panel/api/inbounds/list
+- افزودن کلاینت:  POST {base}/panel/inbound/addClient   body: {"id": <inbound_id>, "settings": "<json string>"}
+- ویرایش کلاینت:  POST {base}/panel/inbound/updateClient/<client_uuid>
+- حذف کلاینت:     POST {base}/panel/inbound/delClient/<client_uuid>
+- ترافیک کلاینت:  GET  {base}/panel/api/inbounds/getClientTraffics/<email>
+- ریست ترافیک:    POST {base}/panel/inbounds/<inbound_id>/<email>/resetTraffic
+  (در برخی نسخه‌ها بدون s:  /panel/inbound/<inbound_id>/<email>/resetTraffic — به‌صورت خودکار fallback می‌شود)
 """
 from __future__ import annotations
 
@@ -23,7 +34,76 @@ import httpx
 
 
 class XUIError(Exception):
-    """خطای ارتباط یا منطق پنل 3x-ui."""
+    """خطای ارتباط یا منطق پنل 3x-ui.
+
+    kind یکی از:
+      auth         اعتبارنامه اشتباه یا نشست قابل بازیابی نبود
+      url          آدرس/مسیر پنل اشتباه است (404/405 یا HTML در مسیر API)
+      tls          خطای تایید گواهی SSL
+      network      قطع ارتباط، DNS، timeout
+      bad_response پاسخ نامعتبر (JSON غیر dict یا خالی)
+      panel        پیام خطای برگشتی از خود پنل
+      generic      سایر
+    """
+
+    def __init__(self, message: str, kind: str = "generic", status: int | None = None):
+        super().__init__(message)
+        self.kind = kind
+        self.status = status
+
+
+# پسوندهای شناخته‌شده‌ای که اگر در انتهای آدرس پنل باشند حذف می‌شوند تا سگمنت تکراری ساخته نشود
+_KNOWN_PATH_SUFFIXES = (
+    "/panel/api/inbounds/list",
+    "/panel/api/inbounds",
+    "/panel/api",
+    "/panel/inbounds",
+    "/panel/inbound",
+    "/panel",
+    "/login",
+    "/sub",
+)
+
+
+def _normalize_panel_url(raw: str) -> tuple[str, str]:
+    """آدرس پنل را به (origin, base_path) نرمال می‌کند.
+
+    مثال‌ها:
+      https://host:2053                     -> (https://host:2053, "")
+      https://host:33382/abcdef/            -> (https://host:33382, "/abcdef")
+      https://host:33382/abcdef/login       -> (https://host:33382, "/abcdef")
+      https://host/panel/api                -> (https://host, "")
+      host:2053                             -> (https://host:2053, "")
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        raise XUIError("آدرس پنل تنظیم نشده است؛ در بخش سرورها آدرس پنل 3x-ui را وارد کنید", kind="url")
+    if not raw.startswith(("http://", "https://")):
+        raw = "https://" + raw
+    raw = raw.rstrip("/")
+    parsed = urlparse(raw)
+    path = (parsed.path or "").rstrip("/")
+    # حذف پسوندهای شناخته‌شده تا مسیر API دوبار تکرار نشود (مثلا /panel/panel/api)
+    changed = True
+    while changed and path:
+        changed = False
+        low = path.lower()
+        for suffix in _KNOWN_PATH_SUFFIXES:
+            if low.endswith(suffix):
+                path = path[: -len(suffix)].rstrip("/")
+                changed = True
+                break
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    return origin, path
+
+
+def _session_message(msg: str) -> bool:
+    """آیا پیام خطای پنل نشان‌دهنده منقضی‌شدن نشست است؟ (مثل «Not logged in» در 3x-ui)"""
+    m = (msg or "").lower()
+    return any(
+        key in m
+        for key in ("logged in", "login", "session", "time out", "timeout", "unauthorized", "未登录")
+    )
 
 
 def _load_json(value: Any) -> dict:
@@ -43,24 +123,17 @@ class XUIPanel:
         base_url: str,
         username: str,
         password: str,
-        verify_ssl: bool = False,
+        verify_ssl: bool = True,
         timeout: float = 20.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
-        if not base_url:
-            raise XUIError("آدرس پنل تنظیم نشده است")
-        raw = base_url.strip()
-        if not raw.startswith(("http://", "https://")):
-            raw = "https://" + raw
-        raw = raw.rstrip("/")
-        parsed = urlparse(raw)
-        # اگر پنل روی وب‌پث سفارشی نصب شده (مثل https://host:port/abcdef/)،
-        # این پیشوند باید به همه مسیرهای API اضافه شود.
-        self.base_path = (parsed.path or "").rstrip("/")
-        self.base_url = f"{parsed.scheme}://{parsed.netloc}"
-        self.display_url = raw
+        self.base_url, self.base_path = _normalize_panel_url(base_url)
+        self.display_url = f"{self.base_url}{self.base_path}"
         self.username = username
         self.password = password
+        self.verify_ssl = bool(verify_ssl)
+        self._logged_in = False
+        self._reset_traffic_path: str | None = None  # مسیری که در این پنل جواب داد
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout,
@@ -70,7 +143,9 @@ class XUIPanel:
         )
 
     def _p(self, path: str) -> str:
-        """افزودن پیشوند مسیر پنل به مسیر API."""
+        """افزودن پیشوند مسیر نصب پنل به مسیر API (بدون سگمنت تکراری)."""
+        if self.base_path and (path == self.base_path or path.startswith(self.base_path + "/")):
+            return path
         return f"{self.base_path}{path}"
 
     async def close(self) -> None:
@@ -82,47 +157,142 @@ class XUIPanel:
     async def __aexit__(self, *exc) -> None:
         await self.close()
 
+    # ---------- خطاها ----------
+
+    def _network_error(self, e: httpx.HTTPError) -> XUIError:
+        cause_text = str(getattr(e, "__cause__", None) or "")
+        combined = f"{e} {cause_text}".lower()
+        if "certificate" in combined or "ssl" in combined or "tls" in combined:
+            return XUIError(
+                "تایید گواهی SSL پنل ناموفق بود. اگر گواهی پنل self-signed است، گزینه «بررسی SSL پنل» را خاموش کنید؛ "
+                "اگر معتبر است، اعتبار و دامنه گواهی را بررسی کنید.",
+                kind="tls",
+            )
+        if isinstance(e, httpx.ConnectError):
+            return XUIError(
+                "اتصال به پنل برقرار نشد (اتصال رد شد). آدرس، پورت، فایروال و روشن بودن پنل را بررسی کنید.",
+                kind="network",
+            )
+        if isinstance(e, httpx.TimeoutException):
+            return XUIError("پنل در زمان مقرر پاسخ نداد (timeout). پورت و شبکه بین سرور و پنل را بررسی کنید.", kind="network")
+        return XUIError(f"ارتباط با پنل برقرار نشد ({e.__class__.__name__})", kind="network")
+
+    def _html_error(self, resp: httpx.Response) -> XUIError:
+        if resp.status_code in (404, 405):
+            return XUIError(
+                f"مسیر API پنل پیدا نشد (HTTP {resp.status_code}). آدرس پنل را دقیقا مثل آدرس ورود در مرورگر وارد کنید "
+                "(با پورت و مسیر نصب، بدون /login در انتها).",
+                kind="url",
+                status=resp.status_code,
+            )
+        return XUIError(
+            f"پنل به‌جای پاسخ API یک صفحه HTML برگرداند (HTTP {resp.status_code}). "
+            "معمولا یعنی آدرس پنل اشتباه است یا نشست معتبر نشد؛ آدرس و اعتبارنامه را بررسی کنید.",
+            kind="url",
+            status=resp.status_code,
+        )
+
+    @staticmethod
+    def _bad_response_error(resp: httpx.Response) -> XUIError:
+        return XUIError(
+            f"پاسخ پنل قابل تفسیر نبود (HTTP {resp.status_code}، JSON نامعتبر). "
+            "نسخه 3x-ui ممکن است با مسیرهای API این برنامه ناسازگار باشد.",
+            kind="bad_response",
+            status=resp.status_code,
+        )
+
+    # ---------- HTTP ----------
+
+    async def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
+        try:
+            return await self._client.request(method, self._p(path), **kwargs)
+        except httpx.HTTPError as e:
+            raise self._network_error(e) from e
+
+    async def _read_json(self, resp: httpx.Response) -> tuple[str, dict | None]:
+        """نوع پاسخ: json | html | invalid  +  dict در صورت JSON."""
+        body = (resp.text or "").lstrip()
+        if body.startswith("<"):
+            return "html", None
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return "invalid", None
+        if not isinstance(data, dict):
+            return "invalid", None
+        return "json", data
+
     # ---------- auth ----------
 
     async def login(self) -> dict:
         try:
-            resp = await self._client.post(self._p("/login"), data={"username": self.username, "password": self.password})
+            resp = await self._client.post(
+                self._p("/login"), data={"username": self.username, "password": self.password}
+            )
         except httpx.HTTPError as e:
-            raise XUIError(f"ارتباط با پنل برقرار نشد ({e.__class__.__name__})") from e
-        try:
-            data = resp.json()
-        except ValueError as e:
-            raise XUIError(self._bad_response_error(resp.status_code)) from e
+            raise self._network_error(e) from e
+        kind, data = await self._read_json(resp)
+        if kind != "json":
+            raise self._html_error(resp)
         if not data.get("success"):
-            raise XUIError(f"ورود به پنل ناموفق بود: {data.get('msg') or 'نام کاربری یا رمز اشتباه است'}")
+            msg = str(data.get("msg") or "")
+            raise XUIError(
+                f"ورود به پنل ناموفق بود: {msg or 'نام کاربری یا رمز اشتباه است'}. "
+                "اعتبارنامه پنل 3x-ui را در بخش «سرورها» بررسی کنید.",
+                kind="auth",
+                status=resp.status_code,
+            )
+        self._logged_in = True
         return data
 
-    def _bad_response_error(self, status_code: int) -> str:
-        text = f"پاسخ نامعتبر از پنل (HTTP {status_code})"
-        if status_code in (404, 405):
-            text += " — آدرس پنل یا مسیر آن اشتباه است؛ همان آدرسی را وارد کنید که با آن وارد پنل می‌شوید (با پورت و مسیر)"
-        return text
-
-    async def _request(self, method: str, path: str, *, relogin: bool = True, **kwargs) -> dict:
-        try:
-            resp = await self._client.request(method, self._p(path), **kwargs)
-        except httpx.HTTPError as e:
-            raise XUIError(f"ارتباط با پنل برقرار نشد ({e.__class__.__name__})") from e
-        try:
-            data = resp.json()
-        except ValueError as e:
-            raise XUIError(self._bad_response_error(resp.status_code)) from e
-
-        if resp.status_code in (401, 403) and relogin:
+    async def _ensure_logged_in(self) -> None:
+        if not self._logged_in:
             await self.login()
-            return await self._request(method, path, relogin=False, **kwargs)
 
-        if isinstance(data, dict) and data.get("success") is False:
+    async def _reauthenticate(self) -> None:
+        self._logged_in = False
+        await self.login()
+
+    # ---------- core request ----------
+
+    async def _request(self, method: str, path: str, *, reauthenticate: bool = True, **kwargs) -> dict:
+        # احراز هویت قبل از هر درخواست محافظت‌شده
+        await self._ensure_logged_in()
+        resp = await self._send(method, path, **kwargs)
+        kind, data = await self._read_json(resp)
+
+        # پاسخ HTML: نشست منقضی شده و پنل به صفحه ورود هدایت کرده (با follow_redirects به HTML 200 می‌رسیم)
+        if kind == "html" and reauthenticate:
+            await self._reauthenticate()
+            resp = await self._send(method, path, **kwargs)
+            kind, data = await self._read_json(resp)
+            if kind != "json":
+                raise self._html_error(resp)
+        elif kind in ("html", "invalid"):
+            raise self._html_error(resp) if kind == "html" else self._bad_response_error(resp)
+
+        if resp.status_code in (401, 403):
+            if reauthenticate:
+                await self._reauthenticate()
+                # عملیات هنوز اجرا نشده؛ تکرار امن است
+                return await self._request(method, path, reauthenticate=False, **kwargs)
+            raise XUIError(
+                f"دسترسی به پنل رد شد (HTTP {resp.status_code}). اعتبارنامه یا دسترسی کاربر پنل را بررسی کنید.",
+                kind="auth",
+                status=resp.status_code,
+            )
+
+        if kind == "invalid":
+            raise self._bad_response_error(resp)
+
+        if data.get("success") is False:
             msg = str(data.get("msg") or "")
-            if relogin and ("login" in msg.lower() or "session" in msg.lower() or "time out" in msg.lower()):
-                await self.login()
-                return await self._request(method, path, relogin=False, **kwargs)
-            raise XUIError(msg or "خطای ناشناخته از پنل")
+            if reauthenticate and _session_message(msg):
+                # نشست منقضی؛ هنوز عملیاتی انجام نشده → لاگین مجدد و تکرار
+                await self._reauthenticate()
+                return await self._request(method, path, reauthenticate=False, **kwargs)
+            raise XUIError(msg or "خطای ناشناخته از پنل", kind="panel", status=resp.status_code)
+
         return data
 
     # ---------- API ----------
@@ -131,7 +301,7 @@ class XUIPanel:
         data = await self._request("GET", "/panel/api/inbounds/list")
         obj = data.get("obj") or data.get("data") or []
         if not isinstance(obj, list):
-            raise XUIError("پاسخ نامعتبر هنگام دریافت اینباندها")
+            raise XUIError("پاسخ نامعتبر هنگام دریافت اینباندها", kind="bad_response")
         return obj
 
     async def add_client(self, inbound_id: int, client: dict) -> dict:
@@ -160,7 +330,28 @@ class XUIPanel:
         return data.get("obj") or data.get("data")
 
     async def reset_traffic(self, inbound_id: int, email: str) -> dict:
-        return await self._request("POST", f"/panel/inbounds/{int(inbound_id)}/{email}/resetTraffic")
+        """ریست ترافیک کلاینت؛ در برخی نسخه‌های 3x-ui مسیر بدون «s» است → fallback خودکار.
+
+        ریست ترافیک idempotent است (نتیجه نهایی همیشه صفر شدن مصرف است)، پس تلاش روی مسیر دوم امن است.
+        """
+        primary = f"/panel/inbounds/{int(inbound_id)}/{email}/resetTraffic"
+        alternate = f"/panel/inbound/{int(inbound_id)}/{email}/resetTraffic"
+        candidates: list[str] = []
+        for candidate in ([self._reset_traffic_path] if self._reset_traffic_path else []) + [primary, alternate]:
+            if candidate not in candidates:
+                candidates.append(candidate)
+        last_error: XUIError | None = None
+        for candidate in candidates:
+            try:
+                data = await self._request("POST", candidate)
+                self._reset_traffic_path = candidate
+                return data
+            except XUIError as e:
+                if e.kind == "url" and e.status == 404:
+                    last_error = e
+                    continue
+                raise
+        raise last_error or XUIError("ریست ترافیک روی پنل ممکن نشد", kind="url")
 
 
 # ---------- ساخت کلاینت و کانفیگ ----------
