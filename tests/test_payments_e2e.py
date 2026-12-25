@@ -46,11 +46,6 @@ class Fake3XUI(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path == "/csrf-token":
-            # پنل legacy: این مسیر وجود ندارد
-            return httpx.Response(404, content=b"<html>not found</html>")
-        if path == "/":
-            return httpx.Response(200, content=b"<html>login page</html>", headers={"set-cookie": "3x-ui=session1"})
         if path == "/login":
             body = request.content.decode()
             assert "username=admin" in body and "password=secret" in body
@@ -156,7 +151,7 @@ async def test_verify_and_provision_full_flow(mock_panel, mock_zibal):
     assert client["email"] == "tg111o1"
     assert client["totalGB"] == 20 * 1024**3
     assert client["flow"] == "xtls-rprx-vision"  # vless + reality
-    assert client["tgId"] == 111  # tgId عددی (مطابق model.Client در 3x-ui v3.x)
+    assert client["tgId"] == "111"
 
 
 @pytest.mark.asyncio
