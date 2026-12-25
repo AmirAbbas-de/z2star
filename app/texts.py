@@ -29,7 +29,16 @@ def esc(v) -> str:
 def welcome(shop: str, extra: str = "") -> str:
     text = f"👋 به <b>{esc(shop)}</b> خوش آمدید!\n\nاز منوی زیر انتخاب کنید 👇"
     if extra:
-        text = f"👋 به <b>{esc(shop)}</b> خوش آمدید!\n\n{extra}\n\nاز منوی زیر انتخاب کنید 👇"
+        # پیام مدیریت نباید HTML تلگرام را بشکند یا تگ دلخواه تزریق کند.
+        text = f"👋 به <b>{esc(shop)}</b> خوش آمدید!\n\n{esc(extra)}\n\nاز منوی زیر انتخاب کنید 👇"
+    return text
+
+
+def welcome_plain(shop: str, extra: str = "") -> str:
+    """نسخه بدون تگ برای پیش‌نمایش وب؛ Jinja خود خروجی را escape می‌کند."""
+    text = f"👋 به {shop} خوش آمدید!\n\nاز منوی زیر انتخاب کنید 👇"
+    if extra:
+        text = f"👋 به {shop} خوش آمدید!\n\n{extra}\n\nاز منوی زیر انتخاب کنید 👇"
     return text
 
 

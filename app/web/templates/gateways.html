@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_header %}
+{% block title %}درگاه‌های پرداخت{% endblock %}
+{% block content %}
+{{ page_header('درگاه‌های پرداخت', 'وضعیت زیبال و آمار تراکنش‌های ثبت‌شده', 'api', '<a href="/settings" class="btn btn-primary"><i class="ti ti-settings" aria-hidden="true"></i>تنظیم درگاه</a>') }}
+<div class="row g-4"><div class="col-lg-5"><div class="card h-100"><div class="card-header"><i class="ti ti-credit-card ms-2" aria-hidden="true"></i>زیبال IPG</div><div class="card-body"><dl class="row mb-0"><dt class="col-6">مرچنت</dt><dd class="col-6" dir="ltr">{{ merchant }}</dd><dt class="col-6">حالت آزمایشی</dt><dd class="col-6">{{ 'فعال' if test_mode == '1' else 'غیرفعال' }}</dd><dt class="col-6">مسیر پرداخت</dt><dd class="col-6" dir="ltr">/start/{trackId}</dd><dt class="col-6">تبدیل مبلغ</dt><dd class="col-6">تومان × ۱۰ = ریال</dd></dl><a href="/settings" class="btn btn-outline-primary mt-3">ویرایش تنظیمات</a></div></div></div>
+<div class="col-lg-7"><div class="stats-grid"><div class="card stat-card stat-success"><div class="card-body"><div class="stat-label">موفق</div><div class="stat-value">{{ successful }}</div></div></div><div class="card stat-card stat-danger"><div class="card-body"><div class="stat-label">ناموفق/لغو</div><div class="stat-value">{{ failed }}</div></div></div><div class="card stat-card stat-warning"><div class="card-body"><div class="stat-label">در انتظار</div><div class="stat-value">{{ pending }}</div></div></div><div class="card stat-card"><div class="card-body"><div class="stat-label">مبلغ موفق</div><div class="stat-value fs-5">{{ revenue | money }}</div></div></div></div></div></div>
+<div class="alert alert-info mt-4"><i class="ti ti-shield-check ms-2" aria-hidden="true"></i>تمام پرداخت‌ها با verify و بررسی مبلغ/سفارش تایید می‌شوند؛ لینک callback به‌تنهایی مبنای اعتبار نیست.</div>
+{% endblock %}

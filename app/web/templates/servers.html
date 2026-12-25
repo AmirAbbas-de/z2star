@@ -1,32 +1,9 @@
 {% extends "base.html" %}
+{% from "_macros.html" import page_header, status_badge, empty_state %}
 {% block title %}سرورها{% endblock %}
 {% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4">
-  <h4 class="mb-0">🖥 سرورها (پنل‌های 3x-ui)</h4>
-  <a href="/servers/new" class="btn btn-primary">+ سرور جدید</a>
-</div>
-<div class="card">
-  <div class="table-responsive">
-    <table class="table table-hover align-middle mb-0">
-      <thead>
-        <tr><th>#</th><th>نام</th><th>آدرس پنل</th><th>آدرس اتصال کاربر</th><th>لینک اشتراک</th><th>پلن‌ها</th><th>وضعیت</th><th></th></tr>
-      </thead>
-      <tbody>
-        {% for s in servers %}
-        <tr>
-          <td>{{ s.id }}</td>
-          <td><strong>{{ s.name }}</strong></td>
-          <td class="text-break">{{ s.base_url }}</td>
-          <td>{{ s.public_address or '—' }}</td>
-          <td class="text-break">{{ s.sub_base_url or '—' }}</td>
-          <td>{{ plan_counts.get(s.id, 0) }}</td>
-          <td>{% if s.is_active %}<span class="badge text-bg-success">فعال</span>{% else %}<span class="badge text-bg-secondary">غیرفعال</span>{% endif %}</td>
-          <td><a class="btn btn-sm btn-outline-primary" href="/servers/{{ s.id }}">مشاهده / ویرایش</a></td>
-        </tr>
-        {% endfor %}
-        {% if not servers %}<tr><td colspan="8" class="text-center text-muted py-4">هنوز سروری اضافه نشده است</td></tr>{% endif %}
-      </tbody>
-    </table>
-  </div>
-</div>
+{{ page_header('سرورها و پنل‌های 3x-ui', 'مدیریت اتصال پنل، آدرس اشتراک و وضعیت سرورها', 'server', '<a href="/servers/new" class="btn btn-primary"><i class="ti ti-plus" aria-hidden="true"></i>سرور جدید</a>') }}
+<div class="card">{% if servers %}<div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr><th>#</th><th>نام</th><th>آدرس پنل</th><th>آدرس اتصال</th><th>لینک اشتراک</th><th>پلن</th><th>وضعیت</th><th></th></tr></thead><tbody>
+{% for s in servers %}<tr><td>{{ s.id }}</td><td><strong>{{ s.name }}</strong></td><td class="text-break" dir="ltr">{{ s.base_url }}</td><td class="text-break">{{ s.public_address or '—' }}</td><td class="text-break">{{ s.sub_base_url or '—' }}</td><td>{{ plan_counts.get(s.id, 0) }}</td><td>{{ status_badge('delivered' if s.is_active else 'disabled') }}</td><td><a class="btn btn-sm btn-outline-primary" href="/servers/{{ s.id }}"><i class="ti ti-settings" aria-hidden="true"></i>مدیریت</a></td></tr>{% endfor %}
+</tbody></table></div>{% else %}{{ empty_state('server', 'سروری اضافه نشده است', 'ابتدا اطلاعات پنل 3x-ui را ثبت کنید.') }}{% endif %}</div>
 {% endblock %}

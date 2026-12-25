@@ -60,7 +60,17 @@ def toman_to_rial(amount_toman: int) -> int:
 
 
 def validate_amount_toman(amount_toman: int) -> int:
-    """اعتبارسنجی محدودیت‌های مستند IPG قبل از ارسال درخواست غیر idempotent."""
+    """اعتبارسنجی محدودیت‌های مستند IPG قبل از ارسال درخواست غیر idempotent.
+
+    مبلغ باید یک عدد صحیح باشد؛ تبدیل ضمنی float، مبلغ را بدون اطلاع کاربر
+    کوتاه می‌کند و می‌تواند باعث تطابق اشتباه با سفارش شود.
+    """
+    if isinstance(amount_toman, bool) or isinstance(amount_toman, float):
+        raise ZibalError("مبلغ پرداخت باید یک عدد صحیح باشد")
+    if isinstance(amount_toman, str):
+        amount_toman = amount_toman.strip()
+        if not amount_toman.isdigit():
+            raise ZibalError("مبلغ پرداخت نامعتبر است")
     try:
         amount = int(amount_toman)
     except (TypeError, ValueError) as exc:

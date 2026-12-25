@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_header %}
+{% block title %}پیش‌نمایش خوش‌آمدگویی ربات{% endblock %}
+{% block content %}
+{{ page_header('پیش‌نمایش تجربه ربات', 'این پیش‌نمایش فقط بصری است و پیام واقعی به کاربر ارسال نمی‌کند', 'eye', '<a href="/settings/bot-appearance" class="btn btn-outline-primary"><i class="ti ti-arrow-right" aria-hidden="true"></i>بازگشت به تنظیمات</a>') }}
+<div class="card"><div class="card-body"><div class="telegram-preview"><div class="telegram-bubble">{% if appearance.enabled and appearance.image %}<img src="/settings/bot-appearance/image/view" alt="تصویر خوش‌آمدگویی">{% endif %}<p>{{ welcome_preview }}</p></div><div class="telegram-menu">{% for button in menu %}<span>{{ button }}</span>{% endfor %}</div></div><div class="alert alert-info mt-4 mb-0"><i class="ti ti-info-circle ms-2" aria-hidden="true"></i>در صورت نبود تصویر یا خطای تحویل، fallback متن موجود فعال می‌شود. برای تست واقعی پرداخت یا ساخت VPN از این صفحه استفاده نکنید.</div></div></div>
+{% endblock %}

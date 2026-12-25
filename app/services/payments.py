@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
 from app.config import now_utc, settings
 from app.database import get_session
-from app.models import Order, Payment, Plan, Server, User, get_setting
+from app.models import Order, Payment, Plan, Server, Setting, User, get_setting, set_setting
 from app.services.xui import (
     XUIError,
     XUIPanel,
@@ -29,6 +31,10 @@ class NotEnoughBalance(Exception):
     pass
 
 
+class _CheckoutConflict(Exception):
+    """The unique checkout key was committed by another worker."""
+
+
 def open_panel(server: Server) -> XUIPanel:
     """ساخت یک کلاینت احراز هویت‌شده برای سرور؛ نشست در همان instance نگه داشته می‌شود."""
     return XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
@@ -40,6 +46,104 @@ _payment_create_lock = asyncio.Lock()
 _wallet_purchase_lock = asyncio.Lock()
 _order_locks: dict[int, asyncio.Lock] = {}
 
+# توکن checkout برای جلوگیری از replay callback پس از delivered نیز لازم است.
+# با جدول settings موجود ذخیره می‌شود؛ بنابراین migration جدید یا تغییر رکوردهای
+# مشتریان لازم نیست. مقدار آن فقط شناسه داخلی order/payment است.
+_CHECKOUT_PREFIX = "purchase_checkout:"
+_CHECKOUT_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
+_ORDER_STATUSES = ("pending", "paid", "delivered", "delivered_disabled", "disabled", "failed", "canceled", "expired")
+_PAYMENT_STATUSES = ("pending", "paid", "failed", "canceled", "expired")
+
+
+def _legacy_checkout(checkout_key: str | None) -> bool:
+    """No-key and handler-derived legacy keys include terminal replays."""
+    return checkout_key is None or checkout_key.startswith("legacy-")
+
+
+def _validate_checkout_key(checkout_key: str | None) -> str | None:
+    if checkout_key is None:
+        return None
+    if not isinstance(checkout_key, str) or not _CHECKOUT_KEY_RE.fullmatch(checkout_key):
+        raise ZibalError("شناسه درخواست خرید نامعتبر است")
+    return checkout_key
+
+
+async def _checkout_record(session, checkout_key: str | None) -> tuple[str, int] | None:
+    checkout_key = _validate_checkout_key(checkout_key)
+    if checkout_key is None:
+        return None
+    row = await session.get(Setting, _CHECKOUT_PREFIX + checkout_key)
+    if row is None:
+        return None
+    try:
+        kind, raw_id = row.value.split(":", 1)
+        record_id = int(raw_id)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ZibalError("ثبت درخواست خرید ناقص است") from exc
+    if kind not in ("order", "payment") or record_id <= 0:
+        raise ZibalError("ثبت درخواست خرید نامعتبر است")
+    return kind, record_id
+
+
+async def _checkout_order(session, checkout_key: str | None) -> Order | None:
+    record = await _checkout_record(session, checkout_key)
+    if record is None:
+        return None
+    kind, order_id = record
+    if kind != "order":
+        raise ZibalError("شناسه درخواست با نوع خرید مطابقت ندارد")
+    order = await session.get(Order, order_id)
+    if order is None:
+        raise ZibalError("سفارش مرتبط با این درخواست یافت نشد")
+    return order
+
+
+async def _checkout_payment(session, checkout_key: str | None) -> Payment | None:
+    record = await _checkout_record(session, checkout_key)
+    if record is None:
+        return None
+    kind, payment_id = record
+    if kind != "payment":
+        raise ZibalError("شناسه درخواست با نوع شارژ مطابقت ندارد")
+    payment = await session.get(Payment, payment_id)
+    if payment is None:
+        raise ZibalError("پرداخت مرتبط با این درخواست یافت نشد")
+    return payment
+
+
+def _check_order_context(order: Order, user: User, plan: Plan, renew_for_order_id: int | None) -> None:
+    if (
+        order.user_id != user.id
+        or order.plan_id != plan.id
+        or order.renew_for_order_id != renew_for_order_id
+    ):
+        raise ZibalError("شناسه درخواست با کاربر یا پلن مطابقت ندارد")
+
+
+async def _remember_checkout(session, checkout_key: str | None, kind: str, record_id: int) -> None:
+    if checkout_key is not None:
+        # این مقدار فقط پس از flush و در همان transaction سفارش/پرداخت commit می‌شود.
+        await set_setting(session, _CHECKOUT_PREFIX + checkout_key, f"{kind}:{record_id}")
+
+
+async def _checkout_order_payment(session, order: Order, user: User, payment_type: str) -> Payment:
+    """A checkout key must never turn an online order into a wallet order."""
+    payment = (
+        await session.execute(
+            select(Payment)
+            .where(
+                Payment.order_id == order.id,
+                Payment.user_id == user.id,
+                Payment.type == payment_type,
+            )
+            .order_by(Payment.id.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+    if payment is None or (payment_type == "wallet" and payment.status != "paid"):
+        raise ZibalError("شناسه درخواست با روش پرداخت مطابقت ندارد")
+    return payment
+
 
 def _order_lock(order_id: int) -> asyncio.Lock:
     return _order_locks.setdefault(order_id, asyncio.Lock())
@@ -49,42 +153,66 @@ def _renewal_filter(order_id: int | None):
     return Order.renew_for_order_id.is_(None) if order_id is None else Order.renew_for_order_id == order_id
 
 
-async def _existing_online_payment(session, user: User, plan: Plan, renew_for_order_id: int | None) -> Payment | None:
-    orders = (
+async def _existing_online_payment(
+    session, user: User, plan: Plan, renew_for_order_id: int | None, include_terminal: bool = False
+) -> Payment | None:
+    order_statuses = _ORDER_STATUSES if include_terminal else ("pending", "paid")
+    payment_statuses = _PAYMENT_STATUSES if include_terminal else ("pending", "paid")
+    return (
         await session.execute(
-            select(Order)
+            select(Payment)
+            .join(Order, Payment.order_id == Order.id)
             .where(
                 Order.user_id == user.id,
                 Order.plan_id == plan.id,
-                Order.status == "pending",
+                Order.status.in_(order_statuses),
+                Payment.user_id == user.id,
+                Payment.type == "online",
+                Payment.status.in_(payment_statuses),
+                _renewal_filter(renew_for_order_id),
+            )
+            .order_by(Payment.id.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+
+
+async def _existing_wallet_order(
+    session, user: User, plan: Plan, renew_for_order_id: int | None, include_terminal: bool = False
+) -> Order | None:
+    """Find the existing wallet order before creating another debit."""
+    order_statuses = _ORDER_STATUSES if include_terminal else ("paid",)
+    payment_statuses = _PAYMENT_STATUSES if include_terminal else ("paid",)
+    return (
+        await session.execute(
+            select(Order)
+            .join(Payment, Payment.order_id == Order.id)
+            .where(
+                Order.user_id == user.id,
+                Order.plan_id == plan.id,
+                Order.status.in_(order_statuses),
+                Payment.user_id == user.id,
+                Payment.type == "wallet",
+                Payment.status.in_(payment_statuses),
                 _renewal_filter(renew_for_order_id),
             )
             .order_by(Order.id.desc())
-            .limit(10)
+            .limit(1)
         )
-    ).scalars().all()
-    for order in orders:
-        payment = (
-            await session.execute(
-                select(Payment)
-                .where(
-                    Payment.order_id == order.id,
-                    Payment.type == "online",
-                    Payment.status == "pending",
-                    Payment.track_id.is_not(None),
-                )
-                .order_by(Payment.id.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if payment is not None:
-            return payment
-    return None
+    ).scalars().first()
 
 
-async def _save_new_payment(session, payment: Payment, order: Order | None, gateway_args: dict) -> Payment:
+async def _save_new_payment(
+    session, payment: Payment, order: Order | None, gateway_args: dict, checkout_key: str | None = None
+) -> Payment:
     """ابتدا pending را commit می‌کنیم تا click تکراری آن را ببیند؛ سپس یک request می‌زنیم."""
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        if checkout_key is not None:
+            raise _CheckoutConflict from None
+        raise
     try:
         gateway = await get_gateway(session)
         track_id = await gateway.request(**gateway_args)
@@ -120,12 +248,28 @@ async def get_gateway(session) -> ZibalGateway:
 
 # ---------- ساخت پرداخت ----------
 
-async def create_online_order_payment(session, user: User, plan: Plan, renew_for_order_id: int | None = None) -> Payment:
+async def create_online_order_payment(
+    session, user: User, plan: Plan, renew_for_order_id: int | None = None, checkout_key: str | None = None
+) -> Payment:
     if user is None:
         raise ZibalError("کاربر یافت نشد")
+    checkout_key = _validate_checkout_key(checkout_key)
     async with _payment_create_lock:
-        existing = await _existing_online_payment(session, user, plan, renew_for_order_id)
+        if checkout_key is not None:
+            existing_order = await _checkout_order(session, checkout_key)
+            if existing_order is not None:
+                _check_order_context(existing_order, user, plan, renew_for_order_id)
+                return await _checkout_order_payment(session, existing_order, user, "online")
+        existing = await _existing_online_payment(
+            session, user, plan, renew_for_order_id, include_terminal=_legacy_checkout(checkout_key)
+        )
         if existing is not None:
+            if checkout_key is not None and existing.order_id is not None:
+                # A new key can still be a retry of an older pending/paid
+                # checkout.  Bind it instead of leaving an unbound replay able
+                # to create another order after delivery.
+                await _remember_checkout(session, checkout_key, "order", existing.order_id)
+                await session.commit()
             return existing
         order = Order(
             user_id=user.id,
@@ -136,30 +280,72 @@ async def create_online_order_payment(session, user: User, plan: Plan, renew_for
         )
         session.add(order)
         await session.flush()
+        await _remember_checkout(session, checkout_key, "order", order.id)
         payment = Payment(user_id=user.id, type="online", order_id=order.id, amount=plan.price, status="pending")
         session.add(payment)
         await session.flush()
-        return await _save_new_payment(
-            session,
-            payment,
-            order,
-            {
-                "amount_toman": plan.price,
-                "callback_url": f"{settings.base_url}/payment/callback",
-                "order_id": order.id,
-                "description": f"خرید اشتراک - سفارش {order.id}",
-            },
-        )
+        try:
+            return await _save_new_payment(
+                session,
+                payment,
+                order,
+                {
+                    "amount_toman": plan.price,
+                    "callback_url": f"{settings.base_url}/payment/callback",
+                    "order_id": order.id,
+                    "description": f"خرید اشتراک - سفارش {order.id}",
+                },
+                checkout_key=checkout_key,
+            )
+        except _CheckoutConflict:
+            # Another worker may have won the unique checkout-key insert.
+            # Roll back this worker's uncommitted order/debit and return the
+            # committed record instead of making a second gateway request.
+            await session.rollback()
+            if checkout_key is None:
+                raise
+            existing_order = await _checkout_order(session, checkout_key)
+            if existing_order is None:
+                raise
+            await session.refresh(user)
+            await session.refresh(plan)
+            _check_order_context(existing_order, user, plan, renew_for_order_id)
+            return await _checkout_order_payment(session, existing_order, user, "online")
 
 
-async def create_topup_payment(session, user: User, amount: int) -> Payment:
+async def create_topup_payment(
+    session, user: User, amount: int, checkout_key: str | None = None
+) -> Payment:
     if user is None:
         raise ZibalError("کاربر یافت نشد")
+    checkout_key = _validate_checkout_key(checkout_key)
     # اعتبارسنجی قبل از ساخت رکورد و قبل از هر request به درگاه.
     from app.services.zibal import validate_amount_toman
 
     amount = validate_amount_toman(amount)
     async with _payment_create_lock:
+        if checkout_key is not None:
+            existing_checkout = await _checkout_payment(session, checkout_key)
+            if existing_checkout is not None:
+                if (
+                    existing_checkout.user_id != user.id
+                    or existing_checkout.type != "topup"
+                    or int(existing_checkout.amount) != amount
+                ):
+                    raise ZibalError("شناسه درخواست با کاربر یا مبلغ شارژ مطابقت ندارد")
+                # Replaying an existing request must not depend on a later
+                # settings change; it still cannot create a new gateway request.
+                return existing_checkout
+        try:
+            configured_minimum = int(str(await get_setting(session, "min_topup", "50000")).strip())
+        except (TypeError, ValueError) as exc:
+            raise ZibalError("تنظیم حداقل مبلغ شارژ کیف پول نامعتبر است") from exc
+        # حداقل ۱۰۰۰ تومانی فرم تنظیمات فروشگاه حفظ می‌شود؛ حداقل ۱۰۰ تومانی
+        # فقط محدودیت عمومی درگاه زیبال است و نباید به جای قاعده فروشگاه استفاده شود.
+        configured_minimum = max(1000, configured_minimum)
+        if amount < configured_minimum:
+            raise ZibalError(f"حداقل مبلغ شارژ {configured_minimum:,} تومان است.")
+        topup_statuses = _PAYMENT_STATUSES if _legacy_checkout(checkout_key) else ("pending",)
         existing = (
             await session.execute(
                 select(Payment)
@@ -167,29 +353,49 @@ async def create_topup_payment(session, user: User, amount: int) -> Payment:
                     Payment.user_id == user.id,
                     Payment.type == "topup",
                     Payment.amount == amount,
-                    Payment.status == "pending",
-                    Payment.track_id.is_not(None),
+                    Payment.status.in_(topup_statuses),
                 )
                 .order_by(Payment.id.desc())
                 .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
+            if checkout_key is not None:
+                await _remember_checkout(session, checkout_key, "payment", existing.id)
+                await session.commit()
             return existing
         payment = Payment(user_id=user.id, type="topup", amount=amount, status="pending")
         session.add(payment)
         await session.flush()
-        return await _save_new_payment(
-            session,
-            payment,
-            None,
-            {
-                "amount_toman": amount,
-                "callback_url": f"{settings.base_url}/payment/callback",
-                "order_id": f"topup-{payment.id}",
-                "description": "شارژ کیف پول",
-            },
-        )
+        await _remember_checkout(session, checkout_key, "payment", payment.id)
+        try:
+            return await _save_new_payment(
+                session,
+                payment,
+                None,
+                {
+                    "amount_toman": amount,
+                    "callback_url": f"{settings.base_url}/payment/callback",
+                    "order_id": f"topup-{payment.id}",
+                    "description": "شارژ کیف پول",
+                },
+                checkout_key=checkout_key,
+            )
+        except _CheckoutConflict:
+            await session.rollback()
+            if checkout_key is None:
+                raise
+            existing_checkout = await _checkout_payment(session, checkout_key)
+            if existing_checkout is None:
+                raise
+            await session.refresh(user)
+            if (
+                existing_checkout.user_id != user.id
+                or existing_checkout.type != "topup"
+                or int(existing_checkout.amount) != amount
+            ):
+                raise ZibalError("شناسه درخواست با کاربر یا مبلغ شارژ مطابقت ندارد")
+            return existing_checkout
 
 
 # ---------- تایید پرداخت ----------
@@ -374,13 +580,30 @@ async def grant_referral_bonus(session, user: User, amount: int) -> None:
 
 # ---------- پرداخت با کیف پول ----------
 
-async def buy_with_wallet(session, user: User, plan: Plan, renew_for_order_id: int | None = None) -> Order:
+async def buy_with_wallet(
+    session, user: User, plan: Plan, renew_for_order_id: int | None = None, checkout_key: str | None = None
+) -> Order:
     if user is None:
         raise NotEnoughBalance("کاربر یافت نشد")
+    checkout_key = _validate_checkout_key(checkout_key)
     price = int(plan.price)
     if price < 0:
         raise NotEnoughBalance("مبلغ پلن نامعتبر است")
     async with _wallet_purchase_lock:
+        if checkout_key is not None:
+            existing_checkout = await _checkout_order(session, checkout_key)
+            if existing_checkout is not None:
+                _check_order_context(existing_checkout, user, plan, renew_for_order_id)
+                await _checkout_order_payment(session, existing_checkout, user, "wallet")
+                return existing_checkout
+        existing = await _existing_wallet_order(
+            session, user, plan, renew_for_order_id, include_terminal=_legacy_checkout(checkout_key)
+        )
+        if existing is not None:
+            if checkout_key is not None:
+                await _remember_checkout(session, checkout_key, "order", existing.id)
+                await session.commit()
+            return existing
         if user.balance < price:
             raise NotEnoughBalance(f"موجودی کیف پول شما {user.balance:,} تومان است")
         # شرط balance >= price در خود UPDATE؛ از overspend در requests هم‌زمان جلوگیری می‌کند.
@@ -405,10 +628,24 @@ async def buy_with_wallet(session, user: User, plan: Plan, renew_for_order_id: i
         )
         session.add(order)
         await session.flush()
+        await _remember_checkout(session, checkout_key, "order", order.id)
         payment = Payment(user_id=user.id, type="wallet", order_id=order.id, amount=price, status="paid", paid_at=paid_at)
         session.add(payment)
         await grant_referral_bonus(session, user, price)
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            if checkout_key is None:
+                raise
+            existing_checkout = await _checkout_order(session, checkout_key)
+            if existing_checkout is None:
+                raise
+            await session.refresh(user)
+            await session.refresh(plan)
+            _check_order_context(existing_checkout, user, plan, renew_for_order_id)
+            await _checkout_order_payment(session, existing_checkout, user, "wallet")
+            return existing_checkout
         return order
 
 
@@ -501,11 +738,24 @@ async def extend_subscription(session, order: Order) -> dict:
     return {"links": links, "sub_link": sub_link, "client": client, "inbound": inbound, "renewed": True}
 
 
-async def fulfill_wallet_renewal(session, original: Order, renewal: Order) -> dict:
-    """تمدید wallet را با همان lock fulfillment آنلاین یکسان می‌کند."""
+async def fulfill_wallet_renewal(session, original: Order, renewal: Order) -> dict | None:
+    """تمدید wallet را سریال می‌کند؛ retry پس از تحویل، تمدید مجدد نمی‌سازد."""
     async with _order_lock(original.id):
         await session.refresh(original)
-        result = await extend_subscription(session, original)
+        await session.refresh(renewal)
+        if renewal.status in ("delivered", "delivered_disabled", "disabled"):
+            return None
+        if renewal.status != "paid":
+            # failed/canceled renewals are not automatic retry candidates.
+            return None
+        try:
+            result = await extend_subscription(session, original)
+        except XUIError:
+            # Do not leave a paid renewal eligible for an automatic panel
+            # retry after a partial/failed external update.
+            renewal.status = "failed"
+            await session.commit()
+            raise
         renewal.status = "delivered"
         await session.commit()
         return result
@@ -551,7 +801,7 @@ async def _fulfill_paid_payment_unlocked(session, payment: Payment) -> str | Non
     order = await session.get(Order, payment.order_id)
     if order is None:
         return "سفارش مرتبط با این پرداخت یافت نشد"
-    if order.status == "delivered":
+    if order.status in ("delivered", "delivered_disabled", "disabled"):
         return None
     if order.status != "paid":
         return "سفارش برای فعال‌سازی مجدد آماده نیست؛ پشتیبانی بررسی کند"
@@ -589,7 +839,7 @@ async def _fulfill_paid_payment_unlocked(session, payment: Payment) -> str | Non
 
 async def _fulfill_new_order_unlocked(session, order: Order) -> str | None:
     """فعال‌سازی یک سفارش پرداخت‌شده (مثلا خرید با کیف پول) و ارسال کانفیگ."""
-    if order.status == "delivered":
+    if order.status in ("delivered", "delivered_disabled", "disabled"):
         return None
     if order.status != "paid":
         return "سفارش پرداخت‌شده نیست"
@@ -607,14 +857,26 @@ async def _fulfill_new_order_unlocked(session, order: Order) -> str | None:
 
 
 async def fulfill_paid_payment(session, payment: Payment) -> str | None:
-    """فعال‌سازی هر سفارش را per-order serialized می‌کند تا callback تکراری client دوم نسازد."""
+    """Serialize fulfillment by the subscription being changed.
+
+    A renewal has its own order row, but both online and wallet renewals must
+    use the original order's lock; otherwise two callbacks can extend the same
+    panel client concurrently.
+    """
     if payment.type == "topup":
         return await _fulfill_paid_payment_unlocked(session, payment)
     order = await session.get(Order, payment.order_id)
     if order is None:
         return "سفارش مرتبط با این پرداخت یافت نشد"
-    async with _order_lock(order.id):
+    lock_order = order
+    if order.renew_for_order_id is not None:
+        original = await session.get(Order, order.renew_for_order_id)
+        if original is not None:
+            lock_order = original
+    async with _order_lock(lock_order.id):
         await session.refresh(order)
+        if lock_order.id != order.id:
+            await session.refresh(lock_order)
         return await _fulfill_paid_payment_unlocked(session, payment)
 
 

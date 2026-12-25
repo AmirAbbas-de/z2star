@@ -1,55 +1,15 @@
 {% extends "base.html" %}
+{% from "_macros.html" import page_header %}
 {% block title %}سرور جدید{% endblock %}
 {% block content %}
-<h4 class="mb-4">🖥 افزودن سرور 3x-ui</h4>
-<div class="card">
-  <div class="card-body">
-    <form method="post" action="/servers/new">
-      <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <div class="row g-3">
-        <div class="col-md-6">
-          <label class="form-label">نام سرور *</label>
-          <input name="name" class="form-control" required placeholder="مثلا: دبی - سرور ۱">
-        </div>
-        <div class="col-md-6">
-          <label class="form-label">آدرس پنل *</label>
-          <input name="base_url" class="form-control" required placeholder="https://panel.example.com:2053" dir="ltr">
-          <div class="form-text">همان آدرسی که با آن وارد پنل 3x-ui می‌شوید — با پورت و مسیر کامل. مثلا اگر آدرس ورود پنل <code>https://host:33382/abcdef/</code> است، همین را کامل وارد کنید.</div>
-        </div>
-        <div class="col-md-6">
-          <label class="form-label">نام کاربری پنل *</label>
-          <input name="username" class="form-control" required dir="ltr">
-        </div>
-        <div class="col-md-6">
-          <label class="form-label">رمز عبور پنل *</label>
-          <input name="password" type="password" class="form-control" required dir="ltr">
-        </div>
-        <div class="col-md-6">
-          <label class="form-label">آدرس اتصال کاربران (اختیاری)</label>
-          <input name="public_address" class="form-control" placeholder="سرور بدون پورت، مثل vpn.example.com" dir="ltr">
-          <div class="form-text">اگر IP/دامنه‌ای که کاربران وصل می‌شوند با دامنه پنل فرق دارد، اینجا بگذارید.</div>
-        </div>
-        <div class="col-md-6">
-          <label class="form-label">آدرس پایه لینک اشتراک (اختیاری)</label>
-          <input name="sub_base_url" class="form-control" placeholder="https://panel.example.com/sub" dir="ltr">
-          <div class="form-text">اگر سابسکریپشن پنل 3x-ui فعال است؛ مثل دامنه + مسیر ساب (مثلا /sub). کاربر لینک خودکار به‌روزشونده می‌گیرد.</div>
-        </div>
-        <div class="col-md-6 d-flex align-items-center gap-4">
-          <div class="form-check form-switch">
-            <input name="verify_ssl" class="form-check-input" type="checkbox" id="verifySsl" checked>
-            <label class="form-check-label" for="verifySsl">بررسی SSL پنل</label>
-          </div>
-          <div class="form-check form-switch">
-            <input name="is_active" class="form-check-input" type="checkbox" id="isActive" checked>
-            <label class="form-check-label" for="isActive">فعال باشد</label>
-          </div>
-        </div>
-      </div>
-      <div class="mt-4">
-        <button class="btn btn-primary">💾 ذخیره</button>
-        <a href="/servers" class="btn btn-outline-secondary">بازگشت</a>
-      </div>
-    </form>
-  </div>
-</div>
+{{ page_header('افزودن سرور 3x-ui', 'اطلاعات اتصال را دقیق و با مسیر کامل پنل وارد کنید', 'server', '<a href="/servers" class="btn btn-outline-secondary">بازگشت</a>') }}
+<div class="card"><div class="card-body"><form method="post" action="/servers/new" class="needs-validation"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="row g-3">
+  <div class="col-md-6"><label for="serverName" class="form-label">نام سرور *</label><input id="serverName" name="name" class="form-control" required placeholder="مثلا: دبی - سرور ۱"></div>
+  <div class="col-md-6"><label for="baseUrl" class="form-label">آدرس پنل *</label><input id="baseUrl" name="base_url" class="form-control" required placeholder="https://panel.example.com:2053" dir="ltr"><div class="form-text">آدرس ورود کامل، شامل پورت و مسیر سفارشی؛ مثال: <code>https://host:33382/abcdef/</code></div></div>
+  <div class="col-md-6"><label for="panelUser" class="form-label">نام کاربری پنل *</label><input id="panelUser" name="username" class="form-control" required dir="ltr" autocomplete="off"></div>
+  <div class="col-md-6"><label for="panelPassword" class="form-label">رمز عبور پنل *</label><input id="panelPassword" name="password" type="password" class="form-control" required dir="ltr" autocomplete="new-password"></div>
+  <div class="col-md-6"><label for="publicAddress" class="form-label">آدرس اتصال کاربران</label><input id="publicAddress" name="public_address" class="form-control" placeholder="vpn.example.com" dir="ltr"><div class="form-text">اگر IP/دامنه اتصال با دامنه پنل متفاوت است.</div></div>
+  <div class="col-md-6"><label for="subBaseUrl" class="form-label">آدرس پایه لینک اشتراک</label><input id="subBaseUrl" name="sub_base_url" class="form-control" placeholder="https://panel.example.com/sub" dir="ltr"></div>
+  <div class="col-md-6 d-flex align-items-center gap-4"><div class="form-check form-switch"><input name="verify_ssl" class="form-check-input" type="checkbox" id="verifySsl" checked><label class="form-check-label" for="verifySsl">بررسی SSL پنل</label></div><div class="form-check form-switch"><input name="is_active" class="form-check-input" type="checkbox" id="isActive" checked><label class="form-check-label" for="isActive">فعال باشد</label></div></div>
+</div><div class="mt-4 setting-actions"><button class="btn btn-primary" type="submit"><i class="ti ti-device-floppy" aria-hidden="true"></i>ذخیره سرور</button><a href="/servers" class="btn btn-outline-secondary">انصراف</a></div></form></div></div>
 {% endblock %}

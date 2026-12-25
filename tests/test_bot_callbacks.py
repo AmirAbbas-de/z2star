@@ -1,14 +1,18 @@
 """Regression tests for Telegram callback delivery, FSM and duplicate clicks."""
 from contextlib import asynccontextmanager
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiogram.types import CallbackQuery, Message, User as TgUser
+from aiogram.types import CallbackQuery, Chat, Message, User as TgUser
 
 from app import texts
 from app.bot.handlers import user as user_handlers
 from app.bot.middlewares import CallbackProcessingMiddleware, UserContextMiddleware
+from app.config import now_utc
+from app.database import get_session
+from app.models import Order, Payment, Plan, Server, User as DbUser
 
 
 def _callback(data: str = "buy:1"):
@@ -136,3 +140,92 @@ def test_callback_data_generation_stays_within_telegram_limit():
     data = markup.inline_keyboard[0][0].callback_data
     assert data == "buy:123456"
     assert len(data.encode()) <= 64
+
+
+def test_wallet_keyboard_assigns_a_distinct_key_to_each_purchase_button():
+    from app import keyboards
+
+    keys = {amount: f"key-{index}" for index, amount in enumerate(keyboards.WALLET_AMOUNTS)}
+    keys["custom"] = "key-custom"
+    markup = keyboards.wallet_kb(checkout_keys=keys)
+    callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
+    assert len(callbacks) == len(keys)
+    assert len(set(callbacks)) == len(keys)
+    assert all(len(data.encode()) <= 64 for data in callbacks)
+
+
+@pytest.mark.asyncio
+async def test_paid_order_check_resumes_unfinished_fulfillment(monkeypatch):
+    async with get_session() as session:
+        user = DbUser(id=42, username="buyer", referral_code="ref42")
+        server = Server(name="panel", base_url="https://panel.example", username="u", password="p")
+        session.add_all([user, server])
+        await session.flush()
+        plan = Plan(name="plan", price=1000, duration_days=30, traffic_gb=10, server_id=server.id, inbound_id=1)
+        session.add(plan)
+        await session.flush()
+        order = Order(user_id=user.id, plan_id=plan.id, amount=1000, status="paid", paid_at=now_utc())
+        session.add(order)
+        await session.flush()
+        payment = Payment(
+            user_id=user.id, type="online", order_id=order.id, amount=1000,
+            status="paid", track_id=123456, paid_at=now_utc(),
+        )
+        session.add(payment)
+        await session.commit()
+        payment_id = payment.id
+
+    fulfill = AsyncMock(return_value=None)
+    respond = AsyncMock()
+    monkeypatch.setattr(user_handlers.svc, "fulfill_paid_payment", fulfill)
+    monkeypatch.setattr(user_handlers, "_respond", respond)
+    monkeypatch.setattr(user_handlers, "_safe_edit", AsyncMock())
+    cb = SimpleNamespace(data=f"chk:{payment_id}", from_user=SimpleNamespace(id=42))
+
+    await user_handlers.cb_check_payment(cb)
+
+    fulfill.assert_awaited_once()
+    respond.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("data", "expected_handler"),
+    [
+        ("buy:1", "cb_plan_detail"),
+        ("pay:1:online", "cb_start_payment"),
+        ("pay:1:online:abcdef12", "cb_start_payment"),
+        ("pay:1:wallet:abcdef12", "cb_start_payment"),
+        ("renew:1", "cb_renew"),
+        ("renewpay:1:online", "cb_renew_pay"),
+        ("renewpay:1:wallet:abcdef12", "cb_renew_pay"),
+        ("topup:100000", "cb_topup"),
+        ("topup:100000:abcdef12", "cb_topup"),
+        ("topup:custom", "cb_topup"),
+        ("topup:custom:abcdef12", "cb_topup"),
+        ("chk:1", "cb_check_payment"),
+    ],
+)
+async def test_legacy_and_tokenized_callbacks_reach_their_handlers(data, expected_handler):
+    """Filter registration must not silently leave a payment button dead."""
+    tg_user = TgUser(id=42, is_bot=False, first_name="Test")
+    message = Message(
+        message_id=10,
+        date=datetime.now(),
+        chat=Chat(id=42, type="private"),
+        from_user=tg_user,
+        text="checkout",
+    )
+    callback = CallbackQuery(
+        id="callback-1",
+        from_user=tg_user,
+        chat_instance="chat-instance",
+        message=message,
+        data=data,
+    )
+    matched = []
+    for handler in user_handlers.router.callback_query.handlers:
+        ok, _ = await handler.check(callback, cb=callback)
+        if ok:
+            matched.append(handler.callback.__name__)
+    assert matched == [expected_handler]

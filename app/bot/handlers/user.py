@@ -1,14 +1,16 @@
 """هندلرهای سمت کاربر بات."""
 from __future__ import annotations
 
+import hashlib
 import logging
+import secrets
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
@@ -19,6 +21,7 @@ from app.models import Order, Payment, Plan, User, get_setting
 from app.services import payments as svc
 from app.services.xui import XUIError
 from app.services.zibal import ZibalError, payment_page_url
+from app.services.welcome import appearance_settings, read_welcome_image, remember_file_id
 
 log = logging.getLogger(__name__)
 router = Router(name="user")
@@ -79,16 +82,51 @@ async def _safe_edit(cb: CallbackQuery, text: str, kb=None) -> None:
     await _send_fallback(cb, text, kb)
 
 
+def _positive_int(raw: str) -> int | None:
+    if not isinstance(raw, str) or not raw.isdigit():
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        # Python limits extremely long integer strings; treat them as invalid
+        # callback input rather than letting a malformed button crash a handler.
+        return None
+    return value if value > 0 else None
+
+
 def _callback_int(cb: CallbackQuery, prefix: str) -> int | None:
     """پارس امن callback_data؛ ورودی جعلی هرگز exception خاموش تولید نمی‌کند."""
     try:
-        raw = cb.data[len(prefix) :]
-        if not cb.data.startswith(prefix) or not raw.isdigit():
+        if not cb.data.startswith(prefix):
             return None
-        value = int(raw)
-        return value if value > 0 else None
-    except (AttributeError, TypeError, ValueError):
+        return _positive_int(cb.data[len(prefix) :])
+    except (AttributeError, TypeError):
         return None
+
+
+def _legacy_checkout_key(user_id: int, message_id: int, data: str) -> str:
+    raw = f"{user_id}:{message_id}:{data}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return f"legacy-{digest}"
+
+
+def _callback_checkout_key(cb: CallbackQuery, supplied_key: str | None = None) -> str:
+    """Return a stable idempotency key, including for pre-token callbacks.
+
+    Telegram repeats the same callback on the same message.  A hash of the
+    user, message and callback data gives legacy buttons a persistent key
+    without changing their callback_data format.  New keyboards already carry
+    a random key; that key is never replaced on a replay.
+    """
+    if supplied_key is not None:
+        return supplied_key
+    message = getattr(cb, "message", None)
+    try:
+        message_id = int(getattr(message, "message_id", 0) or 0)
+    except (TypeError, ValueError):
+        message_id = 0
+    user_id = getattr(getattr(cb, "from_user", None), "id", 0)
+    return _legacy_checkout_key(user_id, message_id, getattr(cb, "data", ""))
 
 
 def _active_plans_query():
@@ -103,8 +141,57 @@ def _active_plans_query():
 
 # ---------------- start ----------------
 
+async def _send_welcome(message: Message, bot: Bot) -> None:
+    """ارسال photo با fallback متن؛ هیچ خطای تصویر کاربر را از منو محروم نمی‌کند."""
+    async with get_session() as session:
+        shop = await get_setting(session, "shop_name", texts.DEFAULT_SHOP)
+        appearance = await appearance_settings(session)
+    text = texts.welcome(shop, appearance["message"])
+    if len(text) > 1000:
+        await message.answer(text, reply_markup=keyboards.main_menu())
+        return
+    if appearance["enabled"] and appearance["image"]:
+        asset = read_welcome_image(appearance["image"])
+        candidates = []
+        if appearance["file_id"]:
+            candidates.append(("file_id", appearance["file_id"]))
+        if asset is not None:
+            data, media_type = asset
+            extension = ".jpg" if media_type == "image/jpeg" else ".png"
+            # اگر file_id ذخیره شده معتبر نباشد، در تلاش دوم از فایل محلی استفاده می‌شود.
+            candidates.append(("local", BufferedInputFile(data, filename=f"welcome{extension}")))
+        for source, candidate in candidates:
+            try:
+                sent = await bot.send_photo(
+                    message.chat.id,
+                    photo=candidate,
+                    caption=text,
+                    reply_markup=keyboards.main_menu(),
+                )
+            except Exception as exc:
+                log.info("welcome photo fallback: %s", exc.__class__.__name__)
+                continue
+            # file_id متعلق به بات و تصویر فعلی است. اگر فایل محلی fallback شد،
+            # file_id قدیمی را نیز با شناسه جدید به‌روز می‌کنیم.
+            if source == "local" or not appearance["file_id"]:
+                photos = getattr(sent, "photo", None)
+                file_id = photos[-1].file_id if photos else ""
+                if file_id:
+                    try:
+                        async with get_session() as session:
+                            current_path = await get_setting(session, "welcome_image_path", "")
+                            if current_path == appearance["image"]:
+                                await remember_file_id(session, file_id)
+                    except Exception:
+                        # ارسال عکس موفق است؛ خطای ذخیره file_id نباید کاربر را
+                        # دوباره به متن بفرستد یا عکس دوم بسازد.
+                        log.exception("could not persist welcome file_id")
+            return
+    await message.answer(text, reply_markup=keyboards.main_menu())
+
+
 @router.message(CommandStart())
-async def cmd_start(message: Message, command: CommandObject, state: FSMContext):
+async def cmd_start(message: Message, command: CommandObject, state: FSMContext, bot: Bot):
     await state.clear()
     payload = (command.args or "").strip()
     async with get_session() as session:
@@ -118,9 +205,7 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
                 if referrer is not None and referrer.id != user.id:
                     user.referred_by_id = referrer.id
                     await session.commit()
-        shop = await get_setting(session, "shop_name", texts.DEFAULT_SHOP)
-        extra = await get_setting(session, "welcome_message", "")
-    await message.answer(texts.welcome(shop, extra), reply_markup=keyboards.main_menu())
+    await _send_welcome(message, bot)
 
 
 @router.callback_query(F.data == "menu:back")
@@ -132,6 +217,33 @@ async def cb_back_to_menu(cb: CallbackQuery, state: FSMContext):
 
 
 # ---------------- خرید ----------------
+
+async def _fulfillment_response(cb: CallbackQuery, session, payment: Payment, already: bool = False) -> None:
+    """پس از تایید، فعال‌سازی را از سر می‌گیرد؛ پرداخت paid نباید لینک پرداخت دوم بسازد."""
+    if payment.type == "topup":
+        if already:
+            await _safe_edit(cb, texts.PAYMENT_ALREADY)
+        else:
+            error = await svc.fulfill_paid_payment(session, payment)
+            if error:
+                await _respond(cb, "⚠️ پرداخت انجام شد اما اعلام شارژ کیف پول ناموفق بود.")
+            else:
+                await _respond(cb, texts.payment_successful())
+        return
+    order = await session.get(Order, payment.order_id) if payment.order_id is not None else None
+    if order is None:
+        await _respond(cb, "⚠️ پرداخت ثبت شد اما سفارش مرتبط یافت نشد؛ پشتیبانی بررسی می‌کند.")
+        return
+    if already and order.status in ("delivered", "delivered_disabled", "disabled"):
+        await _safe_edit(cb, texts.PAYMENT_ALREADY)
+        return
+    error = await svc.fulfill_paid_payment(session, payment)
+    if error:
+        await _respond(cb, "⚠️ پرداخت انجام شد اما فعال‌سازی اشتراک با خطا مواجه شد. پشتیبانی بررسی می‌کند.")
+        return
+    plan = await session.get(Plan, order.plan_id)
+    await _respond(cb, texts.payment_successful(plan.name if plan else None))
+
 
 @router.message(F.text == texts.BTN_BUY)
 async def show_plans(message: Message, state: FSMContext):
@@ -185,18 +297,23 @@ async def cb_plan_detail(cb: CallbackQuery, state: FSMContext):
         limit_ip=plan.limit_ip,
         balance=user.balance if user else 0,
     )
-    await _safe_edit(cb, text + "\n\n" + texts.CHOOSE_METHOD, keyboards.pay_method_kb(plan_id))
+    checkout_key = secrets.token_hex(8)
+    await _safe_edit(cb, text + "\n\n" + texts.CHOOSE_METHOD, keyboards.pay_method_kb(plan_id, checkout_key))
 
 
 @router.callback_query(F.data.startswith("pay:"))
 async def cb_start_payment(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    parts = cb.data.split(":")
-    if len(parts) != 3 or not parts[1].isdigit() or parts[2] not in ("online", "wallet"):
+    if not isinstance(cb.data, str):
         await _safe_edit(cb, "روش پرداخت نامعتبر است؛ لطفا دوباره روش پرداخت را انتخاب کنید.")
         return
-    plan_id = int(parts[1])
+    parts = cb.data.split(":")
+    plan_id = _positive_int(parts[1]) if len(parts) in (3, 4) else None
+    if plan_id is None or parts[2] not in ("online", "wallet"):
+        await _safe_edit(cb, "روش پرداخت نامعتبر است؛ لطفا دوباره روش پرداخت را انتخاب کنید.")
+        return
     method = parts[2]
+    checkout_key = _callback_checkout_key(cb, parts[3] if len(parts) == 4 else None)
     async with get_session() as session:
         plan = (
             await session.execute(
@@ -210,17 +327,32 @@ async def cb_start_payment(cb: CallbackQuery, state: FSMContext):
 
         if method == "online":
             try:
-                payment = await svc.create_online_order_payment(session, user, plan)
+                payment = await svc.create_online_order_payment(session, user, plan, checkout_key=checkout_key)
             except ZibalError as e:
                 await _respond(cb, f"❌ خطا در ایجاد پرداخت:\n{e}")
+                return
+            if payment.status == "paid":
+                await _fulfillment_response(cb, session, payment, already=True)
+                return
+            if payment.status in ("failed", "canceled", "expired"):
+                await _respond(cb, texts.PAYMENT_FAIL)
+                return
+            if payment.track_id is None:
+                await _respond(cb, "پرداخت در حال ساخت است؛ لطفا کمی صبر کنید.")
                 return
             link = payment_page_url(payment.track_id)
             await _safe_edit(cb, texts.pay_link_text(plan.name, payment.amount, payment.track_id), keyboards.payment_kb(payment.id, link))
         else:  # wallet
             try:
-                order = await svc.buy_with_wallet(session, user, plan)
+                order = await svc.buy_with_wallet(session, user, plan, checkout_key=checkout_key)
             except svc.NotEnoughBalance:
                 await _respond(cb, texts.INSUFFICIENT)
+                return
+            except ZibalError as e:
+                await _respond(cb, f"❌ خطا در ایجاد خرید:\n{e}")
+                return
+            if order.status in ("delivered", "delivered_disabled", "disabled"):
+                await _respond(cb, texts.PAYMENT_ALREADY)
                 return
             err = await svc.fulfill_new_order(session, order)
             if err:
@@ -241,7 +373,9 @@ async def cb_check_payment(cb: CallbackQuery):
             await _safe_edit(cb, "پرداخت یافت نشد.")
             return
         if payment.status == "paid":
-            await _safe_edit(cb, texts.PAYMENT_ALREADY)
+            # وضعیت paid یعنی پرداخت معتبر است، نه لزوماً فعال‌سازی موفق.
+            # اگر فعال‌سازی قبلی ناتمام مانده باشد، همین تلاش دوباره آن را ادامه می‌دهد.
+            await _fulfillment_response(cb, session, payment, already=True)
             return
         if payment.track_id is None:
             await _safe_edit(cb, texts.PAYMENT_FAIL)
@@ -256,26 +390,7 @@ async def cb_check_payment(cb: CallbackQuery):
             await _safe_edit(cb, texts.PAYMENT_FAIL + f"\n({result.get('message') or ''})")
             return
 
-        if result.get("already") and payment.type == "topup":
-            await _safe_edit(cb, texts.PAYMENT_ALREADY)
-            return
-        if result.get("already") and payment.order_id:
-            existing_order = await session.get(Order, payment.order_id)
-            if existing_order is not None and existing_order.status == "delivered":
-                await _safe_edit(cb, texts.PAYMENT_ALREADY)
-                return
-
-        err = await svc.fulfill_paid_payment(session, result["payment"])
-        if err:
-            await _respond(cb, "⚠️ پرداخت شد اما فعال‌سازی با خطا مواجه شد. پشتیبانی بررسی می‌کند.")
-        else:
-            plan_name = None
-            if payment.order_id:
-                order = await session.get(Order, payment.order_id)
-                if order:
-                    plan = await session.get(Plan, order.plan_id)
-                    plan_name = plan.name if plan else None
-            await _respond(cb, texts.payment_successful(plan_name))
+        await _fulfillment_response(cb, session, result["payment"], already=bool(result.get("already")))
 
 
 # ---------------- اشتراک‌های من ----------------
@@ -402,18 +517,23 @@ async def cb_renew(cb: CallbackQuery, state: FSMContext):
         limit_ip=plan.limit_ip,
         balance=user.balance if user else 0,
     )
-    await _safe_edit(cb, "♻️ <b>تمدید اشتراک</b>\n\n" + text + "\n\n" + texts.CHOOSE_METHOD, keyboards.renew_method_kb(order.id))
+    checkout_key = secrets.token_hex(8)
+    await _safe_edit(cb, "♻️ <b>تمدید اشتراک</b>\n\n" + text + "\n\n" + texts.CHOOSE_METHOD, keyboards.renew_method_kb(order.id, checkout_key))
 
 
 @router.callback_query(F.data.startswith("renewpay:"))
 async def cb_renew_pay(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    parts = cb.data.split(":")
-    if len(parts) != 3 or not parts[1].isdigit() or parts[2] not in ("online", "wallet"):
+    if not isinstance(cb.data, str):
         await _safe_edit(cb, "درخواست تمدید نامعتبر است؛ لطفا دوباره تلاش کنید.")
         return
-    order_id = int(parts[1])
+    parts = cb.data.split(":")
+    order_id = _positive_int(parts[1]) if len(parts) in (3, 4) else None
+    if order_id is None or parts[2] not in ("online", "wallet"):
+        await _safe_edit(cb, "درخواست تمدید نامعتبر است؛ لطفا دوباره تلاش کنید.")
+        return
     method = parts[2]
+    checkout_key = _callback_checkout_key(cb, parts[3] if len(parts) == 4 else None)
     async with get_session() as session:
         order = (
             await session.execute(
@@ -433,22 +553,44 @@ async def cb_renew_pay(cb: CallbackQuery, state: FSMContext):
 
         if method == "online":
             try:
-                payment = await svc.create_online_order_payment(session, user, plan, renew_for_order_id=order.id)
+                payment = await svc.create_online_order_payment(
+                    session, user, plan, renew_for_order_id=order.id, checkout_key=checkout_key
+                )
             except ZibalError as e:
                 await _respond(cb, f"❌ خطا در ایجاد پرداخت:\n{e}")
+                return
+            if payment.status == "paid":
+                await _fulfillment_response(cb, session, payment, already=True)
+                return
+            if payment.status in ("failed", "canceled", "expired"):
+                await _respond(cb, texts.PAYMENT_FAIL)
+                return
+            if payment.track_id is None:
+                await _respond(cb, "پرداخت در حال ساخت است؛ لطفا کمی صبر کنید.")
                 return
             link = payment_page_url(payment.track_id)
             await _safe_edit(cb, texts.pay_link_text(plan.name, payment.amount, payment.track_id), keyboards.payment_kb(payment.id, link))
         else:
             try:
-                renewal = await svc.buy_with_wallet(session, user, plan, renew_for_order_id=order.id)
+                renewal = await svc.buy_with_wallet(
+                    session, user, plan, renew_for_order_id=order.id, checkout_key=checkout_key
+                )
             except svc.NotEnoughBalance:
                 await _respond(cb, texts.INSUFFICIENT)
+                return
+            except ZibalError as e:
+                await _respond(cb, f"❌ خطا در ایجاد تمدید:\n{e}")
                 return
             try:
                 result = await svc.fulfill_wallet_renewal(session, order, renewal)
             except XUIError as e:
                 await _respond(cb, "⚠️ خطا در تمدید: " + str(e))
+                return
+            if result is None:
+                if renewal.status in ("delivered", "delivered_disabled", "disabled"):
+                    await _respond(cb, texts.PAYMENT_ALREADY)
+                else:
+                    await _respond(cb, "⚠️ این تمدید قبلا ناموفق بوده است؛ پشتیبانی بررسی می‌کند.")
                 return
             await _respond(cb, texts.payment_successful(plan.name))
             await svc.send_to_user(user.id, svc._renew_done_text(order, plan=plan, result=result))
@@ -460,35 +602,60 @@ async def cb_renew_pay(cb: CallbackQuery, state: FSMContext):
 async def wallet_menu(message: Message):
     async with get_session() as session:
         user = await session.get(User, message.from_user.id)
-    await message.answer(texts.wallet_text(user.balance if user else 0), reply_markup=keyboards.wallet_kb())
+    checkout_keys = {amount: secrets.token_hex(8) for amount in keyboards.WALLET_AMOUNTS}
+    checkout_keys["custom"] = secrets.token_hex(8)
+    await message.answer(
+        texts.wallet_text(user.balance if user else 0),
+        reply_markup=keyboards.wallet_kb(checkout_keys=checkout_keys),
+    )
 
 
 @router.callback_query(F.data.startswith("topup:"))
 async def cb_topup(cb: CallbackQuery, state: FSMContext):
+    if not isinstance(cb.data, str):
+        await _safe_edit(cb, "درخواست شارژ کیف پول نامعتبر است.")
+        return
     parts = cb.data.split(":")
-    if len(parts) != 2:
+    if len(parts) not in (2, 3):
         await _safe_edit(cb, "درخواست شارژ کیف پول نامعتبر است.")
         return
     value = parts[1]
+    checkout_key = _callback_checkout_key(cb, parts[2] if len(parts) == 3 else None)
     if value == "custom":
         async with get_session() as session:
             min_topup = int(await get_setting(session, "min_topup", "50000") or "50000")
         await state.set_state(TopupStates.waiting_amount)
+        await state.update_data(checkout_key=checkout_key)
         await _respond(cb, texts.topup_prompt(min_topup), reply_markup=keyboards.cancel_kb())
         return
-    if not value.isdigit() or int(value) <= 0:
+    amount = _positive_int(value)
+    if amount is None:
         await _safe_edit(cb, "مبلغ شارژ نامعتبر است؛ یکی از مبالغ موجود را انتخاب کنید.")
         return
-    await _make_topup(cb, int(value), state)
+    await _make_topup(cb, amount, state, checkout_key)
 
 
 @router.message(TopupStates.waiting_amount)
 async def fsm_topup_amount(message: Message, state: FSMContext):
+    state_data = await state.get_data()
+    checkout_key = state_data.get("checkout_key")
+    if checkout_key is None:
+        # State created by an older bot process may not contain the new key.
+        # The Telegram message id still makes a repeated update idempotent.
+        try:
+            message_id = int(getattr(message, "message_id", 0) or 0)
+        except (TypeError, ValueError):
+            message_id = 0
+        checkout_key = _legacy_checkout_key(message.from_user.id, message_id, "topup:custom")
     raw = fa_digits_to_en(message.text or "").replace(",", "").strip()
     if not raw.isdigit():
         await message.answer("❌ لطفا فقط یک عدد (مبلغ به تومان) ارسال کنید.")
         return
-    amount = int(raw)
+    try:
+        amount = int(raw)
+    except ValueError:
+        await message.answer("❌ مبلغ نامعتبر است.")
+        return
     await state.clear()
     if amount < 0:
         await message.answer("❌ مبلغ نامعتبر است.")
@@ -500,10 +667,19 @@ async def fsm_topup_amount(message: Message, state: FSMContext):
             return
         user = await session.get(User, message.from_user.id)
         try:
-            payment = await svc.create_topup_payment(session, user, amount)
+            payment = await svc.create_topup_payment(session, user, amount, checkout_key=checkout_key)
         except ZibalError as e:
             await message.answer(f"❌ خطا در ایجاد پرداخت:\n{e}")
             return
+    if payment.status in ("failed", "canceled", "expired"):
+        await message.answer(texts.PAYMENT_FAIL)
+        return
+    if payment.status == "paid":
+        await message.answer(texts.PAYMENT_ALREADY, reply_markup=keyboards.main_menu())
+        return
+    if payment.track_id is None:
+        await message.answer("پرداخت در حال ساخت است؛ لطفا کمی صبر کنید.")
+        return
     link = payment_page_url(payment.track_id)
     await message.answer(texts.topup_link_text(amount, payment.track_id), reply_markup=keyboards.payment_kb(payment.id, link))
 
@@ -512,15 +688,24 @@ def fa_digits_to_en(s: str) -> str:
     return s.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
 
 
-async def _make_topup(cb: CallbackQuery, amount: int, state: FSMContext):
+async def _make_topup(cb: CallbackQuery, amount: int, state: FSMContext, checkout_key: str | None = None):
     await state.clear()
     async with get_session() as session:
         user = await session.get(User, cb.from_user.id)
         try:
-            payment = await svc.create_topup_payment(session, user, amount)
+            payment = await svc.create_topup_payment(session, user, amount, checkout_key=checkout_key)
         except ZibalError as e:
             await _respond(cb, f"❌ خطا در ایجاد پرداخت:\n{e}")
             return
+    if payment.status in ("failed", "canceled", "expired"):
+        await _respond(cb, texts.PAYMENT_FAIL)
+        return
+    if payment.status == "paid":
+        await _respond(cb, texts.PAYMENT_ALREADY)
+        return
+    if payment.track_id is None:
+        await _respond(cb, "پرداخت در حال ساخت است؛ لطفا کمی صبر کنید.")
+        return
     link = payment_page_url(payment.track_id)
     await _respond(cb, texts.topup_link_text(amount, payment.track_id), reply_markup=keyboards.payment_kb(payment.id, link))
 

@@ -1,33 +1,10 @@
 {% extends "base.html" %}
+{% from "_macros.html" import page_header, status_badge, empty_state %}
 {% block title %}سفارش‌ها{% endblock %}
 {% block content %}
-<h4 class="mb-4">📦 سفارش‌ها</h4>
-<div class="mb-3 d-flex gap-2 flex-wrap">
-  {% for s, label in [('', 'همه'), ('pending', 'در انتظار'), ('paid', 'پرداخت شده'), ('delivered', 'فعال'), ('disabled', 'غیرفعال'), ('failed', 'خطا'), ('canceled', 'لغو')] %}
-  <a class="btn btn-sm {{ 'btn-primary' if status == s else 'btn-outline-secondary' }}" href="/orders{% if s %}?status={{ s }}{% endif %}">{{ label }}</a>
-  {% endfor %}
-</div>
-<div class="card">
-  <div class="table-responsive">
-    <table class="table table-hover align-middle mb-0">
-      <thead><tr><th>#</th><th>کاربر</th><th>پلن</th><th>مبلغ</th><th>نوع</th><th>وضعیت</th><th>انقضا</th><th>زمان</th><th></th></tr></thead>
-      <tbody>
-        {% for o in orders %}
-        <tr>
-          <td>{{ o.id }}</td>
-          <td>{{ o.user.first_name or o.user.id }}{% if o.user.username %} <small class="text-muted">@{{ o.user.username }}</small>{% endif %}</td>
-          <td>{{ o.plan.name if o.plan else '—' }}</td>
-          <td>{{ o.amount | money }}</td>
-          <td>{% if o.renew_for_order_id %}♻️ تمدید {{ o.renew_for_order_id }}{% else %}خرید{% endif %}</td>
-          <td>{{ {'pending':'⏳','paid':'✅','delivered':'🟢','disabled':'⛔️','failed':'⚠️','canceled':'🚫'}.get(o.status, o.status) }}</td>
-          <td>{{ o.expires_at | fdate if o.expires_at else '—' }}</td>
-          <td>{{ o.created_at | fdate }}</td>
-          <td><a class="btn btn-sm btn-outline-primary" href="/orders/{{ o.id }}">جزئیات</a></td>
-        </tr>
-        {% endfor %}
-        {% if not orders %}<tr><td colspan="9" class="text-center text-muted py-4">سفارشی یافت نشد</td></tr>{% endif %}
-      </tbody>
-    </table>
-  </div>
-</div>
+{{ page_header('سفارش‌ها', 'پیگیری خرید، تمدید و وضعیت فعال‌سازی', 'package') }}
+<div class="mb-3 d-flex gap-2 flex-wrap">{% for s, label in [('', 'همه'), ('pending', 'در انتظار'), ('paid', 'پرداخت شده'), ('delivered', 'فعال'), ('disabled', 'غیرفعال'), ('failed', 'خطا'), ('canceled', 'لغو')] %}<a class="btn btn-sm {{ 'btn-primary' if status == s else 'btn-outline-secondary' }}" href="/orders{% if s %}?status={{ s }}{% endif %}">{{ label }}</a>{% endfor %}</div>
+<div class="card">{% if orders %}<div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr><th>#</th><th>کاربر</th><th>پلن</th><th>مبلغ</th><th>نوع</th><th>وضعیت</th><th>انقضا</th><th>ثبت</th><th></th></tr></thead><tbody>
+{% for o in orders %}<tr><td>{{ o.id }}</td><td>{{ o.user.first_name or o.user.id }}{% if o.user.username %}<small class="d-block text-muted" dir="ltr">@{{ o.user.username }}</small>{% endif %}</td><td>{{ o.plan.name if o.plan else '—' }}</td><td>{{ o.amount | money }}</td><td>{% if o.renew_for_order_id %}<i class="ti ti-refresh ms-1" aria-hidden="true"></i>تمدید #{{ o.renew_for_order_id }}{% else %}خرید جدید{% endif %}</td><td>{{ status_badge(o.status) }}</td><td>{{ o.expires_at | fdate if o.expires_at else '—' }}</td><td>{{ o.created_at | fdate }}</td><td><a class="btn btn-sm btn-outline-primary" href="/orders/{{ o.id }}">جزئیات</a></td></tr>{% endfor %}
+</tbody></table></div>{% else %}{{ empty_state('package', 'سفارشی یافت نشد', 'با فیلتر دیگر تلاش کنید یا سفارش جدیدی ثبت شود.') }}{% endif %}</div>
 {% endblock %}

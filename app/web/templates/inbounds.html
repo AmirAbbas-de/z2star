@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_header, empty_state %}
+{% block title %}اینباندها{% endblock %}
+{% block content %}
+{{ page_header('اینباندهای تعریف‌شده', 'نقشه پلن‌ها به سرور و اینباند 3x-ui؛ برای لیست زنده هر سرور را باز کنید', 'list-details', '<a href="/servers" class="btn btn-outline-primary"><i class="ti ti-server" aria-hidden="true"></i>مدیریت سرورها</a>') }}
+<div class="card">{% if plans %}<div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr><th>سرور</th><th>پلن</th><th>اینباند ID</th><th>وضعیت پلن</th><th></th></tr></thead><tbody>{% for p in plans %}<tr><td><a href="/servers/{{ p.server_id }}">{{ p.server.name if p.server else '—' }}</a></td><td>{{ p.name }}</td><td dir="ltr">{{ p.inbound_id }}</td><td>{{ 'فعال' if p.is_active else 'غیرفعال' }}</td><td><a class="btn btn-sm btn-outline-primary" href="/servers/{{ p.server_id }}">مشاهده اینباندها</a></td></tr>{% endfor %}</tbody></table></div>{% else %}{{ empty_state('list-details', 'اینباندی تعریف نشده است', 'با ساخت پلن، ارتباط سرور و اینباند اینجا نمایش داده می‌شود.') }}{% endif %}</div>
+{% endblock %}

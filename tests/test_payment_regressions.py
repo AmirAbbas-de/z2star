@@ -1,14 +1,18 @@
 """Payment regression tests; all gateway and panel side effects are simulated."""
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from sqlalchemy import func, select
 
+from app.bot.handlers import user as user_handlers
 from app.config import now_utc
 from app.database import get_session
-from app.models import Order, Payment, Plan, Server, User
+from app.models import Order, Payment, Plan, Server, User, set_setting
 from app.services import payments as svc
+from app.services.zibal import ZibalError
 
 
 class FakeGateway:
@@ -89,6 +93,52 @@ async def test_duplicate_online_click_reuses_pending_payment(fake_gateway):
 
 
 @pytest.mark.asyncio
+async def test_legacy_online_callback_replay_after_delivery_does_not_create_an_order(
+    fake_gateway, monkeypatch
+):
+    user_id, plan_id = await seed()
+    monkeypatch.setattr(user_handlers, "_safe_edit", AsyncMock())
+    monkeypatch.setattr(user_handlers, "_respond", AsyncMock())
+    state = SimpleNamespace(clear=AsyncMock())
+    cb = SimpleNamespace(
+        data=f"pay:{plan_id}:online",
+        from_user=SimpleNamespace(id=user_id),
+        message=SimpleNamespace(message_id=701),
+    )
+    await user_handlers.cb_start_payment(cb, state)
+    async with get_session() as session:
+        payment = (await session.execute(select(Payment))).scalars().one()
+        order = await session.get(Order, payment.order_id)
+        payment.status = "paid"
+        order.status = "delivered"
+        await session.commit()
+
+    # This is the old callback format, without a token in callback_data.
+    await user_handlers.cb_start_payment(cb, state)
+    async with get_session() as session:
+        assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 1
+        assert (await session.execute(select(func.count(Payment.id)))).scalar_one() == 1
+    assert len(fake_gateway.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_paid_online_retry_reuses_order_instead_of_charging_twice(fake_gateway):
+    user_id, plan_id = await seed()
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        plan = await session.get(Plan, plan_id)
+        first = await svc.create_online_order_payment(session, user, plan)
+        first.status = "paid"
+        order = await session.get(Order, first.order_id)
+        order.status = "paid"
+        await session.commit()
+        second = await svc.create_online_order_payment(session, user, plan)
+        assert second.id == first.id
+        assert len(fake_gateway.requests) == 1
+        assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 1
+
+
+@pytest.mark.asyncio
 async def test_duplicate_topup_click_reuses_pending_payment(fake_gateway):
     user_id, _ = await seed()
     async with get_session() as session:
@@ -97,6 +147,217 @@ async def test_duplicate_topup_click_reuses_pending_payment(fake_gateway):
         second = await svc.create_topup_payment(session, user, 100000)
         assert first.id == second.id
         assert len(fake_gateway.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_service_replay_after_topup_credit_reuses_payment(fake_gateway):
+    user_id, _ = await seed()
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        first = await svc.create_topup_payment(session, user, 100000)
+        await svc.verify_payment(session, first.track_id)
+        repeated = await svc.create_topup_payment(session, user, 100000)
+        assert repeated.id == first.id
+        assert (await session.get(User, user_id)).balance == 100000
+        assert len(fake_gateway.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_fixed_topup_callback_replay_does_not_credit_twice(
+    fake_gateway, monkeypatch
+):
+    user_id, _ = await seed()
+    monkeypatch.setattr(user_handlers, "_respond", AsyncMock())
+    monkeypatch.setattr(user_handlers, "_safe_edit", AsyncMock())
+    state = SimpleNamespace(clear=AsyncMock())
+    cb = SimpleNamespace(
+        data="topup:100000",
+        from_user=SimpleNamespace(id=user_id),
+        message=SimpleNamespace(message_id=702),
+    )
+    await user_handlers.cb_topup(cb, state)
+    await user_handlers.cb_topup(cb, state)
+    async with get_session() as session:
+        payment = (await session.execute(select(Payment))).scalars().one()
+        await svc.verify_payment(session, payment.track_id)
+
+    # Replaying the old fixed-amount button after the wallet credit is safe.
+    await user_handlers.cb_topup(cb, state)
+    async with get_session() as session:
+        assert (await session.execute(select(func.count(Payment.id)))).scalar_one() == 1
+        assert (await session.get(User, user_id)).balance == 100000
+    assert len(fake_gateway.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_checkout_token_replays_topup_without_another_gateway_request(fake_gateway):
+    user_id, _ = await seed()
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        first = await svc.create_topup_payment(session, user, 100000, checkout_key="topup-replay")
+        await svc.verify_payment(session, first.track_id)
+        await set_setting(session, "min_topup", "200000")
+        await session.commit()
+        second = await svc.create_topup_payment(session, user, 100000, checkout_key="topup-replay")
+        assert second.id == first.id
+        assert len(fake_gateway.requests) == 1
+        assert (await session.get(User, user_id)).balance == 100000
+
+
+@pytest.mark.asyncio
+async def test_legacy_service_replay_after_delivery_reuses_online_order(fake_gateway):
+    user_id, plan_id = await seed()
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        plan = await session.get(Plan, plan_id)
+        first = await svc.create_online_order_payment(session, user, plan)
+        order = await session.get(Order, first.order_id)
+        first.status = "paid"
+        order.status = "delivered"
+        await session.commit()
+        repeated = await svc.create_online_order_payment(session, user, plan)
+        assert repeated.id == first.id
+        assert len(fake_gateway.requests) == 1
+        assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_checkout_token_replays_delivered_online_purchase(fake_gateway):
+    user_id, plan_id = await seed()
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        plan = await session.get(Plan, plan_id)
+        first = await svc.create_online_order_payment(session, user, plan, checkout_key="online-replay")
+        order = await session.get(Order, first.order_id)
+        first.status = "paid"
+        order.status = "delivered"
+        await session.commit()
+
+        repeated = await svc.create_online_order_payment(
+            session, user, plan, checkout_key="online-replay"
+        )
+        assert repeated.id == first.id
+        assert len(fake_gateway.requests) == 1
+        assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 1
+        assert (await session.execute(select(func.count(Payment.id)))).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_fresh_checkout_key_can_start_a_new_purchase_after_delivery(fake_gateway):
+    user_id, plan_id = await seed(balance=5000)
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        plan = await session.get(Plan, plan_id)
+        first = await svc.create_online_order_payment(
+            session, user, plan, checkout_key="first-online"
+        )
+        first_order = await session.get(Order, first.order_id)
+        first.status = "paid"
+        first_order.status = "delivered"
+        await session.commit()
+        second = await svc.create_online_order_payment(
+            session, user, plan, checkout_key="second-online"
+        )
+        assert second.id != first.id
+        assert len(fake_gateway.requests) == 2
+
+        wallet_first = await svc.buy_with_wallet(
+            session, user, plan, checkout_key="first-wallet"
+        )
+        wallet_first.status = "delivered"
+        await session.commit()
+        wallet_second = await svc.buy_with_wallet(
+            session, user, plan, checkout_key="second-wallet"
+        )
+        assert wallet_second.id != wallet_first.id
+        assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 4
+
+
+@pytest.mark.asyncio
+async def test_checkout_token_cannot_switch_payment_method(fake_gateway):
+    user_id, plan_id = await seed(balance=5000)
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        plan = await session.get(Plan, plan_id)
+        payment = await svc.create_online_order_payment(
+            session, user, plan, checkout_key="same-checkout"
+        )
+        with pytest.raises(ZibalError, match="روش پرداخت"):
+            await svc.buy_with_wallet(session, user, plan, checkout_key="same-checkout")
+        assert user.balance == 5000
+        assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 1
+        assert (await session.execute(select(func.count(Payment.id)))).scalar_one() == 1
+        assert len(fake_gateway.requests) == 1
+        assert payment.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_topup_enforces_configured_minimum_before_gateway(fake_gateway):
+    user_id, _ = await seed()
+    async with get_session() as session:
+        await set_setting(session, "min_topup", "50000")
+        await session.commit()
+        user = await session.get(User, user_id)
+        with pytest.raises(ZibalError, match="حداقل"):
+            await svc.create_topup_payment(session, user, 1000)
+        assert (await session.execute(select(func.count(Payment.id)))).scalar_one() == 0
+    assert fake_gateway.requests == []
+
+
+@pytest.mark.asyncio
+async def test_duplicate_wallet_retry_reuses_paid_order(fake_gateway):
+    user_id, plan_id = await seed(balance=5000)
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        plan = await session.get(Plan, plan_id)
+        first = await svc.buy_with_wallet(session, user, plan)
+        second = await svc.buy_with_wallet(session, user, plan)
+        assert first.id == second.id
+        assert user.balance == 4000
+        assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_service_replay_after_wallet_delivery_does_not_debit_again(fake_gateway):
+    user_id, plan_id = await seed(balance=5000)
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        plan = await session.get(Plan, plan_id)
+        first = await svc.buy_with_wallet(session, user, plan)
+        first.status = "delivered"
+        await session.commit()
+        balance_after_first = user.balance
+        repeated = await svc.buy_with_wallet(session, user, plan)
+        assert repeated.id == first.id
+        assert user.balance == balance_after_first
+        assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_checkout_token_replays_delivered_renewal_without_debit(fake_gateway):
+    user_id, plan_id = await seed(balance=5000)
+    async with get_session() as session:
+        user = await session.get(User, user_id)
+        plan = await session.get(Plan, plan_id)
+        original = Order(
+            user_id=user_id, plan_id=plan_id, amount=1000, status="delivered",
+            expires_at=now_utc(),
+        )
+        session.add(original)
+        await session.flush()
+        renewal = await svc.buy_with_wallet(
+            session, user, plan, renew_for_order_id=original.id, checkout_key="renew-replay"
+        )
+        renewal_id = renewal.id
+        renewal.status = "delivered"
+        await session.commit()
+        balance_after_first = user.balance
+        repeated = await svc.buy_with_wallet(
+            session, user, plan, renew_for_order_id=original.id, checkout_key="renew-replay"
+        )
+        assert repeated.id == renewal_id
+        assert user.balance == balance_after_first
+        assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 2
 
 
 @pytest.mark.asyncio
@@ -185,7 +446,8 @@ async def test_concurrent_wallet_purchase_cannot_overspend(fake_gateway):
                 return None
 
     results = await asyncio.gather(purchase(), purchase())
-    assert sum(result is not None for result in results) == 1
+    # دو retry identical باید یک سفارش و یک debit باشند، نه دو خرید مستقل.
+    assert results[0] is not None and results[0] == results[1]
     async with get_session() as session:
         assert (await session.get(User, user_id)).balance == 500
         assert (await session.execute(select(func.count(Order.id)))).scalar_one() == 1
@@ -267,6 +529,69 @@ async def test_online_renewal_fulfillment_marks_renewal_order_delivered(monkeypa
         assert (await session.get(Order, renewal_id)).status == "delivered"
         assert await svc.fulfill_paid_payment(session, payment) is None
     assert extend_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_online_and_wallet_renewal_fulfillment_share_one_extension_lock(monkeypatch):
+    user_id, plan_id = await seed(balance=5000)
+    async with get_session() as session:
+        original = Order(
+            user_id=user_id, plan_id=plan_id, amount=1000, status="delivered",
+            expires_at=now_utc(), client_uuid="client", sub_id="sub",
+        )
+        session.add(original)
+        await session.flush()
+        renewal = Order(
+            user_id=user_id, plan_id=plan_id, amount=1000, status="paid",
+            renew_for_order_id=original.id,
+        )
+        session.add(renewal)
+        await session.flush()
+        # Two payment records on one renewal model a repeated/legacy callback;
+        # both fulfillment entry points must still extend it only once.
+        online_payment = Payment(
+            user_id=user_id, type="online", order_id=renewal.id,
+            amount=1000, status="paid", track_id=778, paid_at=now_utc(),
+        )
+        wallet_payment = Payment(
+            user_id=user_id, type="wallet", order_id=renewal.id,
+            amount=1000, status="paid", paid_at=now_utc(),
+        )
+        session.add_all([online_payment, wallet_payment])
+        await session.commit()
+        original_id = original.id
+        renewal_id = renewal.id
+        online_payment_id = online_payment.id
+
+    extend_calls = 0
+
+    async def fake_extend(session, order):
+        nonlocal extend_calls
+        extend_calls += 1
+        await asyncio.sleep(0.02)
+        return {"links": [], "sub_link": None}
+
+    async def no_message(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(svc, "extend_subscription", fake_extend)
+    monkeypatch.setattr(svc, "send_to_user", no_message)
+
+    async def online_fulfillment():
+        async with get_session() as session:
+            payment = await session.get(Payment, online_payment_id)
+            return await svc.fulfill_paid_payment(session, payment)
+
+    async def wallet_fulfillment():
+        async with get_session() as session:
+            original = await session.get(Order, original_id)
+            renewal = await session.get(Order, renewal_id)
+            return await svc.fulfill_wallet_renewal(session, original, renewal)
+
+    await asyncio.gather(online_fulfillment(), wallet_fulfillment())
+    assert extend_calls == 1
+    async with get_session() as session:
+        assert (await session.get(Order, renewal_id)).status == "delivered"
 
 
 @pytest.mark.asyncio

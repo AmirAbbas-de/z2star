@@ -80,6 +80,12 @@ def test_rial_conversion():
         validate_amount_toman(99)
 
 
+@pytest.mark.parametrize("value", [100.5, 100.0, True, None])
+def test_amount_validation_rejects_non_integer_values(value):
+    with pytest.raises(ZibalError):
+        validate_amount_toman(value)
+
+
 def test_payment_page_uses_official_start_path():
     assert payment_page_url(123456) == "https://gateway.zibal.ir/start/123456"
     with pytest.raises(ZibalError):
