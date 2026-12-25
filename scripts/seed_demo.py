@@ -15,6 +15,7 @@ from app.config import now_utc  # noqa: E402
 from app.database import init_db, get_session  # noqa: E402
 from app.models import (  # noqa: E402
     DEFAULT_SETTINGS,
+    Coupon,
     Order,
     Payment,
     Plan,
@@ -39,6 +40,12 @@ async def main() -> None:
         # تنظیمات پیش‌فرض
         for key, value in DEFAULT_SETTINGS.items():
             await set_setting(session, key, value)
+        # کد تخفیف نمونه
+        coupon = (
+            await session.execute(select(Coupon).where(Coupon.code == "WELCOME10"))
+        ).scalar_one_or_none()
+        if coupon is None:
+            session.add(Coupon(code="WELCOME10", percent=10, is_active=True))
         await session.commit()
 
         existing = (await session.execute(select(Plan.id))).first()

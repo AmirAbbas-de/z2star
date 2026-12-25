@@ -16,8 +16,9 @@
         <table class="table table-sm mb-0">
           <tr><th>کاربر</th><td><a href="/users/{{ order.user.id }}">{{ order.user.full_name }}</a> {% if order.user.username %}<small class="text-muted">@{{ order.user.username }}</small>{% endif %}</td></tr>
           <tr><th>پلن</th><td>{{ order.plan.name if order.plan else '—' }}{% if order.plan and order.plan.server %} <small class="text-muted">({{ order.plan.server.name }} / اینباند {{ order.plan.inbound_id }})</small>{% endif %}</td></tr>
-          <tr><th>مبلغ</th><td>{{ order.amount | money }}</td></tr>
-          <tr><th>نوع</th><td>{{ '♻️ تمدید سفارش ' ~ order.renew_for_order_id if order.renew_for_order_id else 'خرید جدید' }}</td></tr>
+          <tr><th>مبلغ</th><td>{{ order.amount | money }}{% if order.discount %} <small class="text-muted">(تخفیف {{ order.discount | money }} با کد {{ order.coupon_code }})</small>{% endif %}</td></tr>
+          <tr><th>نوع</th><td>{{ '♻️ تمدید سفارش ' ~ order.renew_for_order_id if order.renew_for_order_id else ('🎁 آزمایشی' if order.is_trial else 'خرید جدید') }}</td></tr>
+          <tr><th>سرور / اینباند فعال‌شده</th><td>{% if order.server_id %}#{{ order.server_id }} / اینباند {{ order.inbound_id }}{% else %}<small class="text-muted">— (سفارش قدیمی)</small>{% endif %}</td></tr>
           <tr><th>ایمیل کلاینت (3x-ui)</th><td dir="ltr">{{ order.remark or '—' }}</td></tr>
           <tr><th>UUID</th><td dir="ltr" class="text-break">{{ order.client_uuid or '—' }}</td></tr>
           <tr><th>Sub ID</th><td dir="ltr">{{ order.sub_id or '—' }}</td></tr>

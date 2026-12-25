@@ -62,16 +62,53 @@ class Plan(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     price: Mapped[int] = mapped_column(Integer, default=0)  # تومان
     duration_days: Mapped[int] = mapped_column(Integer, default=30)
+    duration_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)  # اگر ست شود بر days اولویت دارد (برای اشتراک آزمایشی)
     traffic_gb: Mapped[int] = mapped_column(Integer, default=10)  # 0 = نامحدود
     server_id: Mapped[int] = mapped_column(ForeignKey("servers.id"))
     inbound_id: Mapped[int] = mapped_column(Integer)  # id اینباند در 3x-ui
     limit_ip: Mapped[int] = mapped_column(Integer, default=2)
+    is_trial: Mapped[bool] = mapped_column(Boolean, default=False)  # پلن اشتراک آزمایشی رایگان
+    auto_pick: Mapped[bool] = mapped_column(Boolean, default=False)  # انتخاب خودکار کم‌بارترین اینباند بین تارگت‌ها
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc)
 
     server: Mapped[Server] = relationship(back_populates="plans")
+    targets: Mapped[list["PlanTarget"]] = relationship(
+        back_populates="plan", cascade="all, delete-orphan", order_by="PlanTarget.sort_order"
+    )
     orders: Mapped[list["Order"]] = relationship(back_populates="plan")
+
+
+class PlanTarget(Base):
+    """اینباندهای یک پلن روی سرورها (برای فروش چندسروره خودکار)."""
+
+    __tablename__ = "plan_targets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"))
+    server_id: Mapped[int] = mapped_column(ForeignKey("servers.id"))
+    inbound_id: Mapped[int] = mapped_column(Integer)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+
+    plan: Mapped[Plan] = relationship(back_populates="targets")
+    server: Mapped[Server] = relationship()
+
+
+class Coupon(Base):
+    """کد تخفیف."""
+
+    __tablename__ = "coupons"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    percent: Mapped[int] = mapped_column(Integer, default=0)  # ۰ تا ۱۰۰
+    fixed_amount: Mapped[int] = mapped_column(Integer, default=0)  # تومان (با درصد جمع نمی‌شود - اولویت با درصد)
+    max_uses: Mapped[int] = mapped_column(Integer, default=0)  # 0 = نامحدود
+    used_count: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc)
 
 
 class Order(Base):
@@ -87,6 +124,13 @@ class Order(Base):
     amount: Mapped[int] = mapped_column(Integer, default=0)
     # اگر این سفارش «تمدید» یک سفارش قبلی باشد، آی‌دی سفارش اصلی
     renew_for_order_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # سرور/اینباندی که این سفارش روی آن فعال شده (برای فروش چندسروره و تمدید درست)
+    server_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inbound_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # تخفیف
+    discount: Mapped[int] = mapped_column(Integer, default=0)
+    coupon_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    is_trial: Mapped[bool] = mapped_column(Boolean, default=False)
     remark: Mapped[str | None] = mapped_column(String(64), nullable=True)  # ایمیل کلاینت در 3x-ui
     client_uuid: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sub_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -138,6 +182,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "zibal_test_mode": "1",
     "min_topup": "50000",
     "bot_username": "",
+    "force_channel": "",  # یوزرنیم کانال بدون @؛ خالی = اجبار عضویت خاموش
+    "trial_enabled": "0",  # 1 = اشتراک آزمایشی رایگان فعال
 }
 
 

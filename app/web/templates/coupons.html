@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}کدهای تخفیف{% endblock %}
+{% block content %}
+<h4 class="mb-4">🎟 کدهای تخفیف</h4>
+
+<div class="card mb-4">
+  <div class="card-header">ساخت کد جدید</div>
+  <div class="card-body">
+    <form method="post" action="/coupons/new" class="row g-3 align-items-end">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <div class="col-md-2">
+        <label class="form-label">کد *</label>
+        <input name="code" class="form-control text-uppercase" dir="ltr" required placeholder="WELCOME10">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label">درصد تخفیف</label>
+        <input name="percent" type="number" min="0" max="100" class="form-control" placeholder="10">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label">یا مبلغ ثابت (تومان)</label>
+        <input name="fixed_amount" type="number" min="0" class="form-control" placeholder="20000">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label">حداکثر استفاده (0 = نامحدود)</label>
+        <input name="max_uses" type="number" min="0" class="form-control" value="0">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label">تاریخ انقضا (میلادی)</label>
+        <input name="expires_at" type="date" class="form-control">
+      </div>
+      <div class="col-md-2 d-flex align-items-center gap-3 pb-1">
+        <div class="form-check form-switch">
+          <input name="is_active" class="form-check-input" type="checkbox" id="cActive" checked>
+          <label class="form-check-label" for="cActive">فعال</label>
+        </div>
+        <button class="btn btn-primary">➕ افزودن</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-hover align-middle mb-0">
+      <thead><tr><th>کد</th><th>تخفیف</th><th>استفاده</th><th>حداکثر</th><th>انقضا</th><th>وضعیت</th><th></th></tr></thead>
+      <tbody>
+        {% for c in coupons %}
+        <tr>
+          <td><code dir="ltr">{{ c.code }}</code></td>
+          <td>
+            {% if c.percent > 0 %}{{ c.percent }}٪
+            {% else %}{{ c.fixed_amount | money }}{% endif %}
+          </td>
+          <td>{{ c.used_count }}</td>
+          <td>{{ c.max_uses if c.max_uses > 0 else 'نامحدود' }}</td>
+          <td>{{ c.expires_at | fdate if c.expires_at else '—' }}</td>
+          <td>
+            {% if c.is_active %}<span class="badge text-bg-success">فعال</span>
+            {% else %}<span class="badge text-bg-secondary">غیرفعال</span>{% endif %}
+          </td>
+          <td class="text-nowrap">
+            <form method="post" action="/coupons/{{ c.id }}/toggle" class="d-inline">
+              <input type="hidden" name="_csrf" value="{{ csrf }}">
+              <button class="btn btn-sm btn-outline-{{ 'secondary' if c.is_active else 'success' }}">{{ 'غیرفعال' if c.is_active else 'فعال' }}</button>
+            </form>
+            <form method="post" action="/coupons/{{ c.id }}/delete" class="d-inline" onsubmit="return confirm('این کد حذف شود؟')">
+              <input type="hidden" name="_csrf" value="{{ csrf }}">
+              <button class="btn btn-sm btn-outline-danger">حذف</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+        {% if not coupons %}<tr><td colspan="7" class="text-center text-muted py-4">هنوز کد تخفیفی ساخته نشده است</td></tr>{% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

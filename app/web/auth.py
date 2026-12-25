@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import secrets
 
-from fastapi import HTTPException, Request
+from fastapi import Request
 from fastapi.responses import RedirectResponse
 
-from app.config import settings
+
+class CSRFError(Exception):
+    """توکن CSRF نامعتبر بود."""
 
 
 def is_logged_in(request: Request) -> bool:
@@ -31,5 +33,5 @@ async def checked_form(request: Request) -> dict:
     token = request.session.get("csrf")
     submitted = str(form.get("_csrf", ""))
     if not token or submitted != token:
-        raise HTTPException(status_code=400, detail="درخواست نامعتبر است (CSRF)")
+        raise CSRFError()
     return {k: form[k] for k in form.keys()}

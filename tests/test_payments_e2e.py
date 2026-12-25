@@ -1,12 +1,7 @@
-"""تست انتها-به-انتها: تایید پرداخت زیبال -> فعال‌سازی اشتراک روی 3x-ui (هر دو شبیه‌سازی‌شده)."""
-import os
-import tempfile
+"""تست انتها-به-انتها: تایید پرداخت زیبال -> فعال‌سازی اشتراک روی 3x-ui (هر دو شبیه‌سازی‌شده).
 
-_TMP = tempfile.mkdtemp(prefix="vpnshop-e2e-")
-os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_TMP}/test.db"
-os.environ["BASE_URL"] = "https://shop.example.com"
-os.environ["SESSION_SECRET"] = "test-secret"
-
+دیتابیس موقت و پاک‌سازی خودکار در tests/conftest.py انجام می‌شود.
+"""
 import json  # noqa: E402
 
 import httpx  # noqa: E402
@@ -17,91 +12,7 @@ from app.database import get_session, init_db  # noqa: E402
 from app.models import Order, Payment, Plan, Server, User  # noqa: E402
 from app.services import payments as svc  # noqa: E402
 
-
-# ---------- شبیه‌ساز 3x-ui ----------
-
-class Fake3XUI(httpx.AsyncBaseTransport):
-    def __init__(self):
-        self.inbound = {
-            "id": 1,
-            "port": 443,
-            "protocol": "vless",
-            "remark": "main",
-            "settings": json.dumps({"clients": []}),
-            "streamSettings": json.dumps(
-                {
-                    "network": "tcp",
-                    "security": "reality",
-                    "realitySettings": {
-                        "serverNames": ["yahoo.com"],
-                        "privateKey": "P",
-                        "shortIds": ["ab"],
-                        "settings": {"publicKey": "PUB", "fingerprint": "chrome"},
-                    },
-                }
-            ),
-        }
-        self.added_clients = []
-        self.updated_clients = []
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path == "/login":
-            body = request.content.decode()
-            assert "username=admin" in body and "password=secret" in body
-            return httpx.Response(200, json={"success": True}, headers={"set-cookie": "3x-ui=session1"})
-        if path == "/panel/api/inbounds/list":
-            inbound = dict(self.inbound)
-            inbound["settings"] = json.dumps({"clients": self.added_clients})
-            return httpx.Response(200, json={"success": True, "obj": [inbound]})
-        if path == "/panel/inbound/addClient":
-            body = json.loads(request.content)
-            assert body["id"] == 1
-            self.added_clients.extend(json.loads(body["settings"])["clients"])
-            return httpx.Response(200, json={"success": True})
-        if path.startswith("/panel/inbound/updateClient/"):
-            body = json.loads(request.content)
-            assert body["id"] == 1
-            self.updated_clients.extend(json.loads(body["settings"])["clients"])
-            return httpx.Response(200, json={"success": True})
-        return httpx.Response(200, json={"success": False, "msg": "unknown path " + path})
-
-
-# ---------- شبیه‌ساز زیبال ----------
-
-class FakeZibal(httpx.AsyncBaseTransport):
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        body = json.loads(request.content)
-        if path == "/v1/request":
-            assert body["amount"] % 10 == 0  # تومان -> ریال
-            return httpx.Response(200, json={"trackId": 987654321, "result": 100})
-        if path == "/v1/verify":
-            return httpx.Response(200, json={"result": 100, "status": 1, "amount": body.get("amount", 0), "paidAt": "now"})
-        return httpx.Response(200, json={"result": 500})
-
-
-@pytest.fixture()
-def mock_panel(monkeypatch):
-    fake = Fake3XUI()
-    orig_init = svc.XUIPanel.__init__
-
-    def patched_init(self, base_url, username, password, verify_ssl=False, timeout=20.0, transport=None):
-        orig_init(self, base_url, username, password, verify_ssl=verify_ssl, timeout=timeout, transport=fake)
-
-    monkeypatch.setattr(svc.XUIPanel, "__init__", patched_init)
-    return fake
-
-
-@pytest.fixture()
-def mock_zibal(monkeypatch):
-    fake = FakeZibal()
-
-    async def fake_gateway(session):
-        return svc.ZibalGateway("zibal", transport=fake)
-
-    monkeypatch.setattr(svc, "get_gateway", fake_gateway)
-    return fake
+from tests.conftest import Fake3XUI, FakeZibal  # noqa: E402,F401  (برای استفاده احتمالی)
 
 
 async def _seed(user_id: int, balance: int = 0) -> None:

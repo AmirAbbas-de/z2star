@@ -7,8 +7,10 @@ from app import texts
 from app.models import Order, Plan
 
 
-def main_menu() -> ReplyKeyboardMarkup:
+def main_menu(trial: bool = False) -> ReplyKeyboardMarkup:
     rows = [[KeyboardButton(text=b) for b in row] for row in texts.MAIN_MENU]
+    if trial:
+        rows.append([KeyboardButton(text=texts.BTN_TRIAL)])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -29,8 +31,18 @@ def pay_method_kb(plan_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="💳 پرداخت آنلاین", callback_data=f"pay:{plan_id}:online")],
+            [InlineKeyboardButton(text=texts.BTN_COUPON, callback_data=f"coupon:{plan_id}")],
             [InlineKeyboardButton(text="👛 پرداخت از کیف پول", callback_data=f"pay:{plan_id}:wallet")],
             [InlineKeyboardButton(text="« بازگشت به پلن‌ها", callback_data="plans:back")],
+        ]
+    )
+
+
+def force_join_kb(channel: str, target: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"📢 عضویت در @{channel}", url=f"https://t.me/{channel}")],
+            [InlineKeyboardButton(text=texts.BTN_FORCE_CHECK, callback_data=f"chkjoin:{target}")],
         ]
     )
 

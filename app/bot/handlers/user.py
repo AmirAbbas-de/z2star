@@ -8,12 +8,12 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
-from sqlalchemy import select
+from aiogram.types import CallbackQuery, Message, ReplyKeyboardMarkup
+from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
 from app import keyboards, texts
-from app.config import settings
+from app.config import now_utc, settings
 from app.database import get_session
 from app.models import Order, Payment, Plan, User, get_setting
 from app.services import payments as svc
@@ -30,6 +30,10 @@ class TopupStates(StatesGroup):
 
 class SupportStates(StatesGroup):
     waiting_message = State()
+
+
+class PurchaseStates(StatesGroup):
+    waiting_coupon = State()
 
 
 def _safe_edit(cb: CallbackQuery, text: str, kb=None):
@@ -57,11 +61,58 @@ def _safe_edit(cb: CallbackQuery, text: str, kb=None):
             bot.send_message(cb.from_user.id, text, reply_markup=kb)
 
 
+# ---------------- اجبار عضویت در کانال ----------------
+
+async def _force_channel() -> str:
+    async with get_session() as session:
+        return (await get_setting(session, "force_channel", "")).strip().lstrip("@")
+
+
+async def _force_ok(bot: Bot, user_id: int) -> bool:
+    """بررسی عضویت کاربر در کانال اجباری (اگر تنظیم شده باشد)."""
+    channel = await _force_channel()
+    if not channel:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=f"@{channel}", user_id=user_id)
+    except Exception as e:
+        # کانال نامعتبر یا بات ادمین کانال نیست؛ کاربر را بلاک نمی‌کنیم
+        log.warning("force-channel check failed for @%s: %s", channel, e)
+        return True
+    status = member.status
+    if status == "restricted":
+        return bool(getattr(member, "is_member", True))
+    return status in ("member", "administrator", "creator")
+
+
+async def _gate(bot: Bot, message: Message, target: str) -> bool:
+    """اگر کاربر عضو کانال اجباری نباشد پیام عضویت می‌فرستد و False برمی‌گرداند."""
+    if await _force_ok(bot, message.from_user.id):
+        return True
+    channel = await _force_channel()
+    await message.answer(texts.force_join(channel), reply_markup=keyboards.force_join_kb(channel, target))
+    return False
+
+
+async def _trial_menu_enabled() -> bool:
+    async with get_session() as session:
+        if (await get_setting(session, "trial_enabled", "0")) != "1":
+            return False
+        trial_plan = (await session.execute(select(Plan.id).where(Plan.is_trial == True))).first()  # noqa: E712
+        return trial_plan is not None
+
+
+async def _menu() -> ReplyKeyboardMarkup:
+    return keyboards.main_menu(trial=await _trial_menu_enabled())
+
+
 # ---------------- start ----------------
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, command: CommandObject, state: FSMContext):
+async def cmd_start(message: Message, command: CommandObject, state: FSMContext, bot: Bot):
     await state.clear()
+    if not await _gate(bot, message, "start"):
+        return
     payload = (command.args or "").strip()
     async with get_session() as session:
         user = await session.get(User, message.from_user.id)
@@ -76,7 +127,7 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
                     await session.commit()
         shop = await get_setting(session, "shop_name", texts.DEFAULT_SHOP)
         extra = await get_setting(session, "welcome_message", "")
-    await message.answer(texts.welcome(shop, extra), reply_markup=keyboards.main_menu())
+    await message.answer(texts.welcome(shop, extra), reply_markup=await _menu())
 
 
 @router.callback_query(F.data == "menu:back")
@@ -87,13 +138,37 @@ async def cb_back_to_menu(cb: CallbackQuery, state: FSMContext):
     _safe_edit(cb, texts.welcome(shop))
 
 
+@router.callback_query(F.data.startswith("chkjoin:"))
+async def cb_check_join(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    target = cb.data.split(":", 1)[1]
+    if not await _force_ok(bot, cb.from_user.id):
+        await cb.answer(texts.FORCE_STILL, show_alert=True)
+        return
+    await cb.answer("✅ عضویت شما تایید شد!")
+    if cb.message is not None and isinstance(cb.message, Message):
+        if target == "buy":
+            await show_plans(cb.message)
+            return
+        if target == "wallet":
+            await wallet_menu(cb.message)
+            return
+        if target == "trial":
+            await trial_handler(cb.message, state)
+            return
+    async with get_session() as session:
+        shop = await get_setting(session, "shop_name", texts.DEFAULT_SHOP)
+    await cb.message.answer(texts.welcome(shop), reply_markup=await _menu())
+
+
 # ---------------- خرید ----------------
 
 @router.message(F.text == texts.BTN_BUY)
 async def show_plans(message: Message):
     async with get_session() as session:
         plans = (
-            await session.execute(select(Plan).where(Plan.is_active == True).order_by(Plan.sort_order, Plan.id))  # noqa: E712
+            await session.execute(
+                select(Plan).where(Plan.is_active == True, Plan.is_trial == False).order_by(Plan.sort_order, Plan.id)  # noqa: E712
+            )
         ).scalars().all()
     if not plans:
         await message.answer(texts.NO_PLANS)
@@ -105,7 +180,9 @@ async def show_plans(message: Message):
 async def cb_plans_back(cb: CallbackQuery):
     async with get_session() as session:
         plans = (
-            await session.execute(select(Plan).where(Plan.is_active == True).order_by(Plan.sort_order, Plan.id))  # noqa: E712
+            await session.execute(
+                select(Plan).where(Plan.is_active == True, Plan.is_trial == False).order_by(Plan.sort_order, Plan.id)  # noqa: E712
+            )
         ).scalars().all()
     if not plans:
         _safe_edit(cb, texts.NO_PLANS)
@@ -114,12 +191,13 @@ async def cb_plans_back(cb: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("buy:"))
-async def cb_plan_detail(cb: CallbackQuery):
+async def cb_plan_detail(cb: CallbackQuery, state: FSMContext):
+    await state.clear()  # کد تخفیف قبلی پاک شود
     plan_id = int(cb.data.split(":")[1])
     async with get_session() as session:
         plan = await session.get(Plan, plan_id)
         user = await session.get(User, cb.from_user.id)
-    if plan is None or not plan.is_active:
+    if plan is None or not plan.is_active or plan.is_trial:
         _safe_edit(cb, "این پلن دیگر فعال نیست.")
         return
     text = texts.plan_detail(
@@ -130,15 +208,72 @@ async def cb_plan_detail(cb: CallbackQuery):
         traffic_gb=plan.traffic_gb,
         limit_ip=plan.limit_ip,
         balance=user.balance if user else 0,
+        duration_hours=plan.duration_hours,
     )
     _safe_edit(cb, text + "\n\n" + texts.CHOOSE_METHOD, keyboards.pay_method_kb(plan_id))
 
 
+# ---------------- کد تخفیف ----------------
+
+@router.callback_query(F.data.startswith("coupon:"))
+async def cb_coupon(cb: CallbackQuery, state: FSMContext):
+    plan_id = int(cb.data.split(":")[1])
+    await state.set_state(PurchaseStates.waiting_coupon)
+    await state.update_data(plan_id=plan_id)
+    await cb.message.answer(texts.COUPON_PROMPT, reply_markup=keyboards.cancel_kb())
+
+
+@router.message(PurchaseStates.waiting_coupon)
+async def fsm_coupon(message: Message, state: FSMContext):
+    code = (message.text or "").strip()
+    if code == texts.BTN_CANCEL:
+        await state.clear()
+        await message.answer(texts.CANCELED, reply_markup=await _menu())
+        return
+    data = await state.get_data()
+    plan_id = data.get("plan_id")
+    async with get_session() as session:
+        plan = await session.get(Plan, plan_id)
+        user = await session.get(User, message.from_user.id)
+        if plan is None or user is None:
+            await state.clear()
+            await message.answer("پلن یافت نشد.", reply_markup=await _menu())
+            return
+        ok, discount, msg = await svc.validate_coupon(session, code, plan.price)
+        if not ok:
+            await message.answer("❌ " + msg + "\n\nدوباره تلاش کنید یا «❌ انصراف» را بزنید.")
+            return
+        await state.update_data(coupon=code.upper(), discount=discount)
+        await state.set_state(None)  # خروج از حالت ولی حفظ کد تخفیف
+        text = (
+            texts.COUPON_APPLIED
+            + "\n\n"
+            + texts.plan_detail(
+                plan.name,
+                plan.description or "",
+                plan.price,
+                plan.duration_days,
+                plan.traffic_gb,
+                plan.limit_ip,
+                user.balance,
+                discount=discount,
+                duration_hours=plan.duration_hours,
+            )
+        )
+        await message.answer(text, reply_markup=keyboards.pay_method_kb(plan.id))
+
+
+# ---------------- پرداخت ----------------
+
 @router.callback_query(F.data.startswith("pay:"))
 async def cb_start_payment(cb: CallbackQuery, state: FSMContext):
-    await state.clear()
     _, plan_id_raw, method = cb.data.split(":")
     plan_id = int(plan_id_raw)
+    data = await state.get_data()
+    coupon_code = (data.get("coupon") or "").strip() or None
+    if data.get("plan_id") not in (None, plan_id):
+        coupon_code = None  # کد مربوط به پلن دیگری است
+    await state.clear()
     async with get_session() as session:
         plan = await session.get(Plan, plan_id)
         user = await session.get(User, cb.from_user.id)
@@ -148,15 +283,15 @@ async def cb_start_payment(cb: CallbackQuery, state: FSMContext):
 
         if method == "online":
             try:
-                payment = await svc.create_online_order_payment(session, user, plan)
+                payment = await svc.create_online_order_payment(session, user, plan, coupon_code=coupon_code)
             except ZibalError as e:
                 await cb.message.answer(f"❌ خطا در ایجاد پرداخت:\n{e}")
                 return
             link = f"https://gateway.zibal.ir/{payment.track_id}"
-            _safe_edit(cb, texts.pay_link_text(plan.name, plan.price, payment.track_id), keyboards.payment_kb(payment.id, link))
+            _safe_edit(cb, texts.pay_link_text(plan.name, payment.amount, payment.track_id), keyboards.payment_kb(payment.id, link))
         else:  # wallet
             try:
-                order = await svc.buy_with_wallet(session, user, plan)
+                order = await svc.buy_with_wallet(session, user, plan, coupon_code=coupon_code)
             except svc.NotEnoughBalance:
                 await cb.message.answer(texts.INSUFFICIENT)
                 return
@@ -206,6 +341,49 @@ async def cb_check_payment(cb: CallbackQuery):
                     plan = await session.get(Plan, order.plan_id)
                     plan_name = plan.name if plan else None
             await cb.message.answer(texts.payment_successful(plan_name))
+
+
+# ---------------- اشتراک آزمایشی رایگان ----------------
+
+@router.message(F.text == texts.BTN_TRIAL)
+async def trial_handler(message: Message, state: FSMContext, bot: Bot):
+    await state.clear()
+    if not await _gate(bot, message, "trial"):
+        return
+    async with get_session() as session:
+        enabled = (await get_setting(session, "trial_enabled", "0")) == "1"
+        plan = (
+            await session.execute(select(Plan).where(Plan.is_trial == True, Plan.is_active == True))  # noqa: E712
+        ).scalars().first()
+        if not enabled or plan is None:
+            await message.answer(texts.TRIAL_OFF)
+            return
+        used = (
+            await session.execute(
+                select(func.count(Order.id))
+                .select_from(Order)
+                .join(Plan, Order.plan_id == Plan.id)
+                .where(Order.user_id == message.from_user.id, Plan.is_trial == True)  # noqa: E712
+            )
+        ).scalar_one()
+        if used:
+            await message.answer(texts.TRIAL_USED)
+            return
+        order = Order(
+            user_id=message.from_user.id,
+            plan_id=plan.id,
+            amount=0,
+            status="paid",
+            paid_at=now_utc(),
+            is_trial=True,
+        )
+        session.add(order)
+        await session.commit()
+        err = await svc.fulfill_new_order(session, order)
+    if err:
+        await message.answer("⚠️ خطا در فعال‌سازی اشتراک آزمایشی: " + err + "\nپشتیبانی بررسی می‌کند.")
+    else:
+        await message.answer("🎁 اشتراک آزمایشی شما فعال شد! مشخصات در پیام بعدی 👆")
 
 
 # ---------------- اشتراک‌های من ----------------
@@ -318,6 +496,7 @@ async def cb_renew(cb: CallbackQuery):
         traffic_gb=plan.traffic_gb,
         limit_ip=plan.limit_ip,
         balance=user.balance if user else 0,
+        duration_hours=plan.duration_hours,
     )
     _safe_edit(cb, "♻️ <b>تمدید اشتراک</b>\n\n" + text + "\n\n" + texts.CHOOSE_METHOD, keyboards.renew_method_kb(order.id))
 
@@ -348,10 +527,10 @@ async def cb_renew_pay(cb: CallbackQuery):
                 await cb.message.answer(f"❌ خطا در ایجاد پرداخت:\n{e}")
                 return
             link = f"https://gateway.zibal.ir/{payment.track_id}"
-            _safe_edit(cb, texts.pay_link_text(plan.name, plan.price, payment.track_id), keyboards.payment_kb(payment.id, link))
+            _safe_edit(cb, texts.pay_link_text(plan.name, payment.amount, payment.track_id), keyboards.payment_kb(payment.id, link))
         else:
             try:
-                renewal = await svc.buy_with_wallet(session, user, plan, renew_for_order_id=order.id)
+                await svc.buy_with_wallet(session, user, plan, renew_for_order_id=order.id)
             except svc.NotEnoughBalance:
                 await cb.message.answer(texts.INSUFFICIENT)
                 return
@@ -368,7 +547,9 @@ async def cb_renew_pay(cb: CallbackQuery):
 # ---------------- کیف پول ----------------
 
 @router.message(F.text == texts.BTN_WALLET)
-async def wallet_menu(message: Message):
+async def wallet_menu(message: Message, bot: Bot):
+    if not await _gate(bot, message, "wallet"):
+        return
     async with get_session() as session:
         user = await session.get(User, message.from_user.id)
     await message.answer(texts.wallet_text(user.balance if user else 0), reply_markup=keyboards.wallet_kb())
@@ -388,7 +569,12 @@ async def cb_topup(cb: CallbackQuery, state: FSMContext):
 
 @router.message(TopupStates.waiting_amount)
 async def fsm_topup_amount(message: Message, state: FSMContext):
-    raw = fa_digits_to_en(message.text or "").replace(",", "").strip()
+    raw_text = (message.text or "").strip()
+    if raw_text == texts.BTN_CANCEL:
+        await state.clear()
+        await message.answer(texts.CANCELED, reply_markup=await _menu())
+        return
+    raw = fa_digits_to_en(raw_text).replace(",", "").strip()
     if not raw.isdigit():
         await message.answer("❌ لطفا فقط یک عدد (مبلغ به تومان) ارسال کنید.")
         return
@@ -465,6 +651,10 @@ async def support_prompt(message: Message, state: FSMContext):
 
 @router.message(SupportStates.waiting_message)
 async def fsm_support(message: Message, state: FSMContext, bot: Bot):
+    if (message.text or "") == texts.BTN_CANCEL:
+        await state.clear()
+        await message.answer(texts.CANCELED, reply_markup=await _menu())
+        return
     await state.clear()
     # ارسال پیام به همه ادمین‌های بات
     async with get_session() as session:
@@ -480,7 +670,7 @@ async def fsm_support(message: Message, state: FSMContext, bot: Bot):
     note = ""
     if forwarded == 0:
         note = "\n⚠️ فعلا هیچ ادمینی در دسترس نیست؛ ADMIN_IDS را در فایل .env تنظیم کنید."
-    await message.answer(texts.SUPPORT_SENT + note, reply_markup=keyboards.main_menu())
+    await message.answer(texts.SUPPORT_SENT + note, reply_markup=await _menu())
 
 
 # ---------------- راهنما و انصراف ----------------
@@ -493,4 +683,4 @@ async def help_message(message: Message):
 @router.message(F.text == texts.BTN_CANCEL)
 async def cancel_action(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer(texts.CANCELED, reply_markup=keyboards.main_menu())
+    await message.answer(texts.CANCELED, reply_markup=await _menu())

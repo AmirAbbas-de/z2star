@@ -25,6 +25,12 @@
             <label class="form-label">درصد پورسانت معرفی دوستان</label>
             <input name="referral_percent" type="number" min="0" max="100" class="form-control" value="{{ values.referral_percent }}">
           </div>
+          <hr class="my-3">
+          <div class="mb-1">
+            <label class="form-label">کانال اجباری (یوزرنیم بدون @)</label>
+            <input name="force_channel" class="form-control" dir="ltr" value="{{ values.force_channel }}" placeholder="mychannel">
+            <div class="form-text">اگر پر شود، کاربر باید عضو این کانال شود تا از ربات استفاده کند. بات باید ادمین کانال باشد.</div>
+          </div>
         </div>
       </div>
     </div>
@@ -58,9 +64,82 @@
         این آدرس باید با HTTPS در دسترس باشد تا کاربر بعد از پرداخت به آن منتقل شود.
       </div>
     </div>
+
+    <div class="col-12">
+      <div class="card">
+        <div class="card-header">🎁 اشتراک آزمایشی رایگان</div>
+        <div class="card-body">
+          <form method="post" action="/settings/trial" class="row g-3 align-items-end">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <div class="col-md-2 d-flex align-items-center">
+              <div class="form-check form-switch">
+                <input name="enabled" class="form-check-input" type="checkbox" id="trialEnabled" {{ 'checked' if values.trial_enabled == '1' }}>
+                <label class="form-check-label" for="trialEnabled">فعال باشد</label>
+              </div>
+            </div>
+            <div class="col-md-2">
+              <label class="form-label">حجم (گیگابایت)</label>
+              <input name="traffic_gb" type="number" min="0" class="form-control" value="{{ trial_plan.traffic_gb if trial_plan else 1 }}">
+            </div>
+            <div class="col-md-2">
+              <label class="form-label">مدت (ساعت)</label>
+              <input name="duration_hours" type="number" min="1" class="form-control" value="{{ trial_plan.duration_hours if trial_plan else 2 }}">
+            </div>
+            <div class="col-md-3">
+              <label class="form-label">سرور</label>
+              <select name="server_id" id="trialServerSelect" class="form-select">
+                <option value="">— انتخاب سرور —</option>
+                {% for s in servers %}
+                <option value="{{ s.id }}" {{ 'selected' if trial_plan and trial_plan.server_id == s.id }}>{{ s.name }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-md-3">
+              <label class="form-label">اینباند</label>
+              <select name="inbound_id" id="trialInboundSelect" class="form-select">
+                <option value="">— اول سرور را انتخاب کنید —</option>
+                {% if trial_plan %}
+                <option value="{{ trial_plan.inbound_id }}" selected>اینباند فعلی: {{ trial_plan.inbound_id }} ({{ trial_plan.server.name if trial_plan.server }})</option>
+                {% endif %}
+              </select>
+            </div>
+            <div class="col-12">
+              <button class="btn btn-primary">💾 ذخیره اشتراک آزمایشی</button>
+              <small class="text-muted ms-2">هر کاربر فقط یک بار می‌تواند استفاده کند؛ کانفیگ همان‌طور عادی ساخته و ارسال می‌شود.</small>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
   </div>
   <div class="mt-4">
     <button class="btn btn-primary">💾 ذخیره تنظیمات</button>
   </div>
 </form>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const tServer = document.getElementById('trialServerSelect');
+const tInbound = document.getElementById('trialInboundSelect');
+if (tServer && tInbound) {
+  tServer.addEventListener('change', async () => {
+    const sid = tServer.value;
+    tInbound.innerHTML = '<option value="">— در حال دریافت… —</option>';
+    if (!sid) { tInbound.innerHTML = '<option value="">— اول سرور را انتخاب کنید —</option>'; return; }
+    try {
+      const res = await fetch(`/servers/${sid}/inbounds`);
+      const data = await res.json();
+      if (!data.ok) { tInbound.innerHTML = `<option value="">خطا: ${data.message}</option>`; return; }
+      let html = '<option value="">— انتخاب اینباند —</option>';
+      for (const i of data.inbounds) {
+        html += `<option value="${i.id}">${i.remark} (${i.protocol}:${i.port})</option>`;
+      }
+      tInbound.innerHTML = html;
+    } catch (e) {
+      tInbound.innerHTML = '<option value="">خطا در ارتباط</option>';
+    }
+  });
+}
+</script>
 {% endblock %}

@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from app.config import now_utc, settings
 from app.database import get_session
-from app.models import Order, Payment, Plan, Server, User, get_setting
+from app.models import Coupon, Order, Payment, Plan, PlanTarget, Server, User, get_setting
 from app.services.xui import (
     XUIError,
     XUIPanel,
@@ -39,27 +39,83 @@ async def get_gateway(session) -> ZibalGateway:
     return ZibalGateway(merchant)
 
 
+# ---------- کد تخفیف ----------
+
+async def validate_coupon(session, code: str, price: int) -> tuple[bool, int, str]:
+    """بررسی کد تخفیف. خروجی: (معتبر؟, مبلغ تخفیف, پیام)."""
+    code = (code or "").strip().upper()
+    if not code:
+        return False, 0, "کد تخفیف خالی است"
+    coupon = (await session.execute(select(Coupon).where(Coupon.code == code))).scalar_one_or_none()
+    if coupon is None:
+        return False, 0, "کد تخفیف معتبر نیست"
+    if not coupon.is_active:
+        return False, 0, "این کد تخفیف غیرفعال شده است"
+    if coupon.expires_at is not None and coupon.expires_at < now_utc():
+        return False, 0, "این کد تخفیف منقضی شده است"
+    if coupon.max_uses and coupon.used_count >= coupon.max_uses:
+        return False, 0, "ظرفیت استفاده از این کد پر شده است"
+    if coupon.percent > 0:
+        discount = int(price) * int(coupon.percent) // 100
+    else:
+        discount = min(int(coupon.fixed_amount), int(price))
+    discount = max(0, min(discount, int(price)))
+    if discount <= 0:
+        return False, 0, "این کد تخفیف روی این پلن اثری ندارد"
+    return True, discount, f"کد تخفیف معتبر است: {discount:,} تومان تخفیف"
+
+
+async def _consume_coupon(session, code: str | None) -> None:
+    """یک استفاده از کد تخفیف ثبت می‌کند."""
+    if not code:
+        return
+    coupon = (
+        await session.execute(select(Coupon).where(Coupon.code == code.strip().upper()))
+    ).scalar_one_or_none()
+    if coupon is not None:
+        coupon.used_count += 1
+
+
+async def final_price(session, plan: Plan, coupon_code: str | None) -> tuple[int, int]:
+    """محاسبه مبلغ نهایی سفارش. خروجی: (مبلغ نهایی, مبلغ تخفیف)."""
+    if coupon_code:
+        ok, discount, _ = await validate_coupon(session, coupon_code, plan.price)
+        if ok:
+            return int(plan.price) - discount, discount
+    return int(plan.price), 0
+
+
+def _normalize_coupon(code: str | None) -> str | None:
+    code = (code or "").strip().upper()
+    return code or None
+
+
 # ---------- ساخت پرداخت ----------
 
-async def create_online_order_payment(session, user: User, plan: Plan, renew_for_order_id: int | None = None) -> Payment:
+async def create_online_order_payment(
+    session, user: User, plan: Plan, renew_for_order_id: int | None = None, coupon_code: str | None = None
+) -> Payment:
+    amount, discount = await final_price(session, plan, coupon_code)
     order = Order(
         user_id=user.id,
         plan_id=plan.id,
-        amount=plan.price,
+        amount=amount,
+        discount=discount,
+        coupon_code=_normalize_coupon(coupon_code) if discount else None,
         status="pending",
         renew_for_order_id=renew_for_order_id,
     )
     session.add(order)
     await session.flush()
 
-    payment = Payment(user_id=user.id, type="online", order_id=order.id, amount=plan.price, status="pending")
+    payment = Payment(user_id=user.id, type="online", order_id=order.id, amount=amount, status="pending")
     session.add(payment)
     await session.flush()
 
     gateway = await get_gateway(session)
     callback = f"{settings.base_url}/payment/callback"
     track_id = await gateway.request(
-        amount_toman=plan.price,
+        amount_toman=amount,
         callback_url=callback,
         order_id=order.id,
         description=f"خرید اشتراک - سفارش {order.id}",
@@ -116,6 +172,7 @@ async def verify_payment(session, track_id: int | str) -> dict:
             order.status = "paid"
             order.paid_at = now_utc()
             await grant_referral_bonus(session, user, int(order.amount))
+            await _consume_coupon(session, order.coupon_code)
     await session.commit()
     return {"ok": True, "payment": payment, "message": "پرداخت با موفقیت تایید شد"}
 
@@ -150,23 +207,30 @@ async def grant_referral_bonus(session, user: User, amount: int) -> None:
 
 # ---------- پرداخت با کیف پول ----------
 
-async def buy_with_wallet(session, user: User, plan: Plan, renew_for_order_id: int | None = None) -> Order:
-    if user.balance < plan.price:
+async def buy_with_wallet(
+    session, user: User, plan: Plan, renew_for_order_id: int | None = None, coupon_code: str | None = None
+) -> Order:
+    amount, discount = await final_price(session, plan, coupon_code)
+    if user.balance < amount:
         raise NotEnoughBalance(f"موجودی کیف پول شما {user.balance:,} تومان است")
-    user.balance -= int(plan.price)
+    user.balance -= int(amount)
     order = Order(
         user_id=user.id,
         plan_id=plan.id,
-        amount=plan.price,
+        amount=amount,
+        discount=discount,
+        coupon_code=_normalize_coupon(coupon_code) if discount else None,
         status="paid",
         paid_at=now_utc(),
         renew_for_order_id=renew_for_order_id,
     )
     session.add(order)
     await session.flush()
-    payment = Payment(user_id=user.id, type="wallet", order_id=order.id, amount=plan.price, status="paid", paid_at=now_utc())
+    payment = Payment(user_id=user.id, type="wallet", order_id=order.id, amount=amount, status="paid", paid_at=now_utc())
     session.add(payment)
-    await grant_referral_bonus(session, user, int(plan.price))
+    await grant_referral_bonus(session, user, int(amount))
+    if discount:
+        await _consume_coupon(session, coupon_code)
     await session.commit()
     return order
 
@@ -180,21 +244,69 @@ async def _load_plan_with_server(session, plan_id: int) -> Plan:
     return plan
 
 
-async def provision_order(session, order: Order) -> dict:
-    """ساخت کلاینت روی اینباند پنل و ثبت مشخصات در سفارش. خروجی برای ساخت پیام."""
-    plan = await _load_plan_with_server(session, order.plan_id)
-    server = plan.server
+async def _plan_targets(session, plan: Plan) -> list[tuple[Server, int]]:
+    """لیست (سرور، اینباند)های قابل استفاده برای پلن.
+
+    اگر پلن تارگت ثبت‌شده داشته باشد از همان‌ها استفاده می‌شود؛
+    وگرنه به ترکیب قدیمی server_id/inbound_id خود پلن fallback می‌کند.
+    """
+    rows = (
+        await session.execute(
+            select(Server, PlanTarget.inbound_id)
+            .join(PlanTarget, PlanTarget.server_id == Server.id)
+            .where(PlanTarget.plan_id == plan.id, Server.is_active == True)  # noqa: E712
+            .order_by(PlanTarget.sort_order, PlanTarget.id)
+        )
+    ).all()
+    if rows:
+        return [(server, int(inbound_id)) for server, inbound_id in rows]
+    return [(plan.server, int(plan.inbound_id))]
+
+
+async def _resolve_order_target(session, order: Order, plan: Plan) -> tuple[Server, int]:
+    """سرور/اینباندی که سفارش روی آن فعال شده (برای تمدید و عملیات مدیریتی)."""
+    if order.server_id:
+        server = await session.get(Server, order.server_id)
+        if server is not None:
+            return server, int(order.inbound_id or plan.inbound_id)
+    return plan.server, int(plan.inbound_id)
+
+
+def _order_expiry_ms(plan: Plan) -> int:
+    if plan.duration_hours:
+        return now_ms() + int(plan.duration_hours) * 3600000
+    return now_ms() + int(plan.duration_days) * 86400000
+
+
+async def _least_loaded_targets(session, targets: list[tuple[Server, int]]) -> list[tuple[Server, int]]:
+    """مرتب‌سازی تارگت‌ها بر اساس تعداد کلاینت هر اینباند (کم‌بارترین اول)."""
+    by_server: dict[int, dict[int, int]] = {}
+    for server, inbound_id in targets:
+        if server.id in by_server:
+            continue
+        panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
+        try:
+            inbounds = await panel.get_inbounds()
+            by_server[server.id] = {int(i.get("id") or 0): len(_clients_of(i)) for i in inbounds}
+        except XUIError:
+            by_server[server.id] = {}
+        finally:
+            await panel.close()
+    return sorted(targets, key=lambda t: by_server.get(t[0].id, {}).get(t[1], 1 << 30))
+
+
+async def _create_client_on(server: Server, inbound_id: int, plan: Plan, order: Order) -> tuple[dict, dict, str, int, str]:
+    """ساخت کلاینت روی یک تارگت مشخص. خروجی: (client, inbound, sub_id, expiry_ms, email)."""
     panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
     try:
         inbounds = await panel.get_inbounds()
-        inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(plan.inbound_id)), None)
+        inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(inbound_id)), None)
         if inbound is None:
-            raise XUIError(f"اینباند شماره {plan.inbound_id} روی سرور «{server.name}» یافت نشد")
-
+            raise XUIError(f"اینباند شماره {inbound_id} روی سرور «{server.name}» یافت نشد")
         email = f"tg{order.user_id}o{order.id}"
         sub_id = new_sub_id()
         total_bytes = int(plan.traffic_gb) * 1024**3 if int(plan.traffic_gb) > 0 else 0
-        expiry_ms = now_ms() + int(plan.duration_days) * 86400000
+        expiry_ms = _order_expiry_ms(plan)
         client = make_client(
             inbound,
             email=email,
@@ -204,32 +316,59 @@ async def provision_order(session, order: Order) -> dict:
             tg_id=order.user_id,
             sub_id=sub_id,
         )
-        await panel.add_client(int(plan.inbound_id), client)
+        await panel.add_client(int(inbound_id), client)
+        return client, inbound, sub_id, expiry_ms, email
     finally:
         await panel.close()
+
+
+async def provision_order(session, order: Order) -> dict:
+    """ساخت کلاینت روی بهترین اینباند پنل و ثبت مشخصات در سفارش. خروجی برای ساخت پیام."""
+    plan = await _load_plan_with_server(session, order.plan_id)
+    targets = await _plan_targets(session, plan)
+    if plan.auto_pick and len(targets) > 1:
+        targets = await _least_loaded_targets(session, targets)
+
+    last_err: Exception | None = None
+    client = inbound = sub_id = email = None
+    expiry_ms = 0
+    chosen: tuple[Server, int] | None = None
+    for server, inbound_id in targets:
+        try:
+            client, inbound, sub_id, expiry_ms, email = await _create_client_on(server, inbound_id, plan, order)
+            chosen = (server, inbound_id)
+            break
+        except XUIError as e:
+            last_err = e
+            continue
+    if chosen is None or client is None or inbound is None:
+        raise XUIError(f"هیچ‌کدام از سرورهای این پلن پاسخ ندادند: {last_err}")
+    server, inbound_id_used = chosen
 
     order.remark = email
     order.client_uuid = client["id"]
     order.sub_id = sub_id
     order.status = "delivered"
     order.expires_at = ms_to_utc_naive(expiry_ms)
+    order.server_id = server.id
+    order.inbound_id = inbound_id_used
 
     server_host = server.public_address or (server.base_url.split("//")[-1].split("/")[0].split(":")[0])
     links = build_links(inbound, client, server_host)
     sub_link = build_sub_link(server.sub_base_url, sub_id)
-    return {"links": links, "sub_link": sub_link, "client": client, "inbound": inbound}
+    return {"links": links, "sub_link": sub_link, "client": client, "inbound": inbound, "server": server}
 
 
 async def extend_subscription(session, order: Order) -> dict:
     """تمدید یک اشتراک موجود: تمدید زمان و افزودن حجم روی همان کلاینت پنل."""
     plan = await _load_plan_with_server(session, order.plan_id)
-    server = plan.server
+    server, inbound_id = await _resolve_order_target(session, order, plan)
     panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
     try:
         inbounds = await panel.get_inbounds()
-        inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(plan.inbound_id)), None)
+        inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(inbound_id)), None)
         if inbound is None:
-            raise XUIError(f"اینباند شماره {plan.inbound_id} روی سرور «{server.name}» یافت نشد")
+            raise XUIError(f"اینباند شماره {inbound_id} روی سرور «{server.name}» یافت نشد")
 
         clients = _clients_of(inbound)
         client = next(
@@ -241,13 +380,17 @@ async def extend_subscription(session, order: Order) -> dict:
 
         now = now_ms()
         base = max(int(client.get("expiryTime") or 0), now)
-        new_expiry = base + int(plan.duration_days) * 86400000
-        extra_bytes = int(plan.traffic_gb) * 1024**3 if int(plan.traffic_gb) > 0 else 0
+        if plan.duration_hours:
+            new_expiry = now + int(plan.duration_hours) * 3600000
+            extra_bytes = int(plan.traffic_gb) * 1024**3 if int(plan.traffic_gb) > 0 else 0
+        else:
+            new_expiry = base + int(plan.duration_days) * 86400000
+            extra_bytes = int(plan.traffic_gb) * 1024**3 if int(plan.traffic_gb) > 0 else 0
         client["expiryTime"] = new_expiry
         if extra_bytes:
             client["totalGB"] = int(client.get("totalGB") or 0) + extra_bytes
         client["enable"] = True
-        await panel.update_client(int(plan.inbound_id), client)
+        await panel.update_client(int(inbound_id), client)
     finally:
         await panel.close()
 
@@ -393,11 +536,11 @@ def _renew_done_text(original: Order, plan: Plan, result: dict) -> str:
 async def order_configs_live(session, order: Order) -> dict:
     """دریافت کانفیگ‌های زنده سفارش از پنل (برای ارسال مجدد و نمایش)."""
     plan = await _load_plan_with_server(session, order.plan_id)
-    server = plan.server
+    server, inbound_id = await _resolve_order_target(session, order, plan)
     panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
     try:
         inbounds = await panel.get_inbounds()
-        inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(plan.inbound_id)), None)
+        inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(inbound_id)), None)
         if inbound is None:
             raise XUIError(f"اینباند {plan.inbound_id} یافت نشد")
         clients = _clients_of(inbound)
@@ -422,11 +565,11 @@ async def order_configs_live(session, order: Order) -> dict:
 
 async def admin_toggle_client(session, order: Order, enable: bool) -> None:
     plan = await _load_plan_with_server(session, order.plan_id)
-    server = plan.server
+    server, inbound_id = await _resolve_order_target(session, order, plan)
     panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
     try:
         inbounds = await panel.get_inbounds()
-        inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(plan.inbound_id)), None)
+        inbound = next((i for i in inbounds if int(i.get("id") or 0) == int(inbound_id)), None)
         if inbound is None:
             raise XUIError(f"اینباند {plan.inbound_id} یافت نشد")
         client = next(
@@ -443,22 +586,22 @@ async def admin_toggle_client(session, order: Order, enable: bool) -> None:
 
 async def admin_reset_traffic(session, order: Order) -> None:
     plan = await _load_plan_with_server(session, order.plan_id)
-    server = plan.server
+    server, inbound_id = await _resolve_order_target(session, order, plan)
     panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
     try:
-        await panel.reset_traffic(int(plan.inbound_id), order.remark or "")
+        await panel.reset_traffic(int(inbound_id), order.remark or "")
     finally:
         await panel.close()
 
 
 async def admin_delete_client(session, order: Order) -> None:
     plan = await _load_plan_with_server(session, order.plan_id)
-    server = plan.server
+    server, inbound_id = await _resolve_order_target(session, order, plan)
     panel = XUIPanel(server.base_url, server.username, server.password, verify_ssl=bool(server.verify_ssl))
     try:
         if order.client_uuid:
             try:
-                await panel.delete_client(int(plan.inbound_id), order.client_uuid)
+                await panel.delete_client(int(inbound_id), order.client_uuid)
             except XUIError as e:
                 if "not exist" not in str(e).lower():
                     raise
