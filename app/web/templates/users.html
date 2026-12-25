@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}کاربران{% endblock %}
+{% block content %}
+<h4 class="mb-4">👥 کاربران</h4>
+<form class="row g-2 mb-3" method="get" action="/users">
+  <div class="col-md-4">
+    <input name="q" class="form-control" placeholder="جستجو با آی‌دی، یوزرنیم یا نام…" value="{{ q }}">
+  </div>
+  <div class="col-auto">
+    <button class="btn btn-outline-primary">🔍 جستجو</button>
+  </div>
+</form>
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-hover align-middle mb-0">
+      <thead>
+        <tr><th>آی‌دی تلگرام</th><th>نام</th><th>یوزرنیم</th><th>موجودی</th><th>دعوت‌شده</th><th>وضعیت</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for u in users %}
+        <tr>
+          <td dir="ltr">{{ u.id }}</td>
+          <td>{{ u.full_name }}</td>
+          <td>{% if u.username %}<a href="https://t.me/{{ u.username }}" target="_blank" rel="noopener">@{{ u.username }}</a>{% else %}—{% endif %}</td>
+          <td>{{ u.balance | money }}</td>
+          <td>{{ u.referred_by_id or '—' }}</td>
+          <td>
+            {% if u.is_banned %}<span class="badge text-bg-danger">بن</span>{% endif %}
+            {% if u.is_admin %}<span class="badge text-bg-dark">ادمین</span>{% endif %}
+            {% if not u.is_banned and not u.is_admin %}<span class="badge text-bg-success">عادی</span>{% endif %}
+          </td>
+          <td><a class="btn btn-sm btn-outline-primary" href="/users/{{ u.id }}">مشاهده</a></td>
+        </tr>
+        {% endfor %}
+        {% if not users %}<tr><td colspan="7" class="text-center text-muted py-4">کاربری یافت نشد</td></tr>{% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

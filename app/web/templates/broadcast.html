@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}پیام همگانی{% endblock %}
+{% block content %}
+<h4 class="mb-4">📣 پیام همگانی</h4>
+<div class="card mb-4">
+  <div class="card-body">
+    <form method="post" action="/broadcast">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <textarea name="text" class="form-control mb-3" rows="6" placeholder="متن پیام (HTML پشتیبانی می‌شود: <b>متن</b>)" required></textarea>
+      <button class="btn btn-primary" {{ 'disabled' if bc.running }}>🚀 شروع ارسال</button>
+      <small class="text-muted ms-2">پیام با فاصله مناسب برای همه کاربران غیر بن‌شده ارسال می‌شود.</small>
+    </form>
+  </div>
+</div>
+
+<div class="card" id="statusCard" style="display:none;">
+  <div class="card-header">پیشرفت ارسال</div>
+  <div class="card-body">
+    <div class="progress mb-2" style="height: 24px;">
+      <div id="bar" class="progress-bar" style="width:0%">0%</div>
+    </div>
+    <div id="statusText" class="text-muted"></div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const card = document.getElementById('statusCard');
+const bar = document.getElementById('bar');
+const txt = document.getElementById('statusText');
+let timer = null;
+function poll() {
+  fetch('/broadcast/status').then(r => r.json()).then(d => {
+    if (d.running || (d.total && d.sent + d.failed >= d.total && d.sent + d.failed > 0)) {
+      card.style.display = '';
+      const done = d.sent + d.failed;
+      const pct = d.total ? Math.round(done * 100 / d.total) : 0;
+      bar.style.width = pct + '%';
+      bar.textContent = pct + '%';
+      txt.textContent = d.running
+        ? `در حال ارسال… ارسال‌شده: ${d.sent} ناموفق: ${d.failed} از ${d.total || '—'}`
+        : `تمام شد ✅ موفق: ${d.sent} ناموفق: ${d.failed}`;
+      if (!d.running) { clearInterval(timer); setTimeout(() => location.reload(), 1500); }
+    }
+  });
+}
+poll();
+timer = setInterval(poll, 2000);
+</script>
+{% endblock %}

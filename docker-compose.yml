@@ -1,0 +1,31 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    # اگر از caddy استفاده می‌کنید، خط زیر را کامنت کنید:
+    ports:
+      - "8000:8000"
+
+  # پراکسی با SSL خودکار (پیشنهادی برای کال‌بک زیبال).
+  # در .env مقدار DOMAIN را بگذارید، سپس: docker compose up -d caddy
+  # و پورت app بالا را کامنت کنید.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    profiles: ["caddy"]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

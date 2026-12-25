@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}سفارش {{ order.id }}{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <h4 class="mb-0">📦 سفارش #{{ order.id }}</h4>
+  <span class="badge fs-6 text-bg-{{ {'pending':'warning','paid':'info','delivered':'success','disabled':'dark','failed':'danger','canceled':'secondary'}.get(order.status, 'light') }}">
+    {{ {'pending':'⏳ در انتظار پرداخت','paid':'✅ پرداخت شده','delivered':'🟢 فعال','disabled':'⛔️ غیرفعال','failed':'⚠️ خطا در فعال‌سازی','canceled':'🚫 لغو شده'}.get(order.status, order.status) }}
+  </span>
+</div>
+
+<div class="row g-4">
+  <div class="col-md-6">
+    <div class="card h-100">
+      <div class="card-header">مشخصات</div>
+      <div class="card-body">
+        <table class="table table-sm mb-0">
+          <tr><th>کاربر</th><td><a href="/users/{{ order.user.id }}">{{ order.user.full_name }}</a> {% if order.user.username %}<small class="text-muted">@{{ order.user.username }}</small>{% endif %}</td></tr>
+          <tr><th>پلن</th><td>{{ order.plan.name if order.plan else '—' }}{% if order.plan and order.plan.server %} <small class="text-muted">({{ order.plan.server.name }} / اینباند {{ order.plan.inbound_id }})</small>{% endif %}</td></tr>
+          <tr><th>مبلغ</th><td>{{ order.amount | money }}</td></tr>
+          <tr><th>نوع</th><td>{{ '♻️ تمدید سفارش ' ~ order.renew_for_order_id if order.renew_for_order_id else 'خرید جدید' }}</td></tr>
+          <tr><th>ایمیل کلاینت (3x-ui)</th><td dir="ltr">{{ order.remark or '—' }}</td></tr>
+          <tr><th>UUID</th><td dir="ltr" class="text-break">{{ order.client_uuid or '—' }}</td></tr>
+          <tr><th>Sub ID</th><td dir="ltr">{{ order.sub_id or '—' }}</td></tr>
+          <tr><th>زمان ثبت</th><td>{{ order.created_at | fdate }}</td></tr>
+          <tr><th>زمان پرداخت</th><td>{{ order.paid_at | fdate if order.paid_at else '—' }}</td></tr>
+          <tr><th>انقضا</th><td>{{ order.expires_at | fdate if order.expires_at else '—' }}</td></tr>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-md-6">
+    <div class="card h-100">
+      <div class="card-header">عملیات (روی پنل 3x-ui)</div>
+      <div class="card-body d-grid gap-2">
+        {% if order.status in ('delivered', 'disabled') %}
+        <form method="post" action="/orders/{{ order.id }}/resend">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <button class="btn btn-outline-primary w-100">📨 ارسال مجدد کانفیگ‌ها به کاربر</button>
+        </form>
+        <form method="post" action="/orders/{{ order.id }}/reset-traffic">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <button class="btn btn-outline-info w-100" onclick="return confirm('ترافیک این اشتراک صفر شود؟')">🔄 صفر کردن ترافیک</button>
+        </form>
+        <form method="post" action="/orders/{{ order.id }}/toggle">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          {% if order.status == 'delivered' %}
+          <button class="btn btn-outline-warning w-100" onclick="return confirm('اشتراک غیرفعال شود؟')">⛔️ غیرفعال کردن اشتراک</button>
+          {% else %}
+          <button class="btn btn-outline-success w-100">🟢 فعال کردن اشتراک</button>
+          {% endif %}
+        </form>
+        <form method="post" action="/orders/{{ order.id }}/cancel" onsubmit="return confirm('سفارش لغو و کلاینت از پنل حذف شود؟')">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <button class="btn btn-outline-danger w-100">🗑 لغو سفارش و حذف کلاینت</button>
+        </form>
+        {% else %}
+        <div class="text-muted py-3 text-center">برای سفارش‌های فعال‌نشده عملیاتی وجود ندارد.</div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="mt-4">
+  <a href="/orders" class="btn btn-outline-secondary">« بازگشت به سفارش‌ها</a>
+</div>
+{% endblock %}

@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block title %}کاربر {{ user.id }}{% endblock %}
+{% block content %}
+<h4 class="mb-4">👤 {{ user.full_name }} {% if user.username %}<small class="text-muted">@{{ user.username }}</small>{% endif %}</h4>
+
+<div class="row g-3 mb-4">
+  <div class="col-md-4">
+    <div class="card stat-card"><div class="card-body">
+      <div class="stat-label">موجودی کیف پول</div>
+      <div class="stat-value">{{ user.balance | money }}</div>
+    </div></div>
+  </div>
+  <div class="col-md-4">
+    <div class="card stat-card"><div class="card-body">
+      <div class="stat-label">تعداد دعوت‌شده‌ها</div>
+      <div class="stat-value">{{ invited }}</div>
+    </div></div>
+  </div>
+  <div class="col-md-4">
+    <div class="card stat-card"><div class="card-body">
+      <div class="stat-label">عضویت از</div>
+      <div class="stat-value fs-5">{{ user.created_at | fdate }}</div>
+    </div></div>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-header">عملیات</div>
+  <div class="card-body">
+    <div class="row g-3">
+      <div class="col-md-6">
+        <form method="post" action="/users/{{ user.id }}/balance" class="input-group">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <input name="amount" type="number" class="form-control" placeholder="مقدار تغییر موجودی (مثلا 100000 یا منفی: -50000)">
+          <button class="btn btn-primary">اعمال</button>
+        </form>
+      </div>
+      <div class="col-md-6 d-flex flex-wrap gap-2">
+        <form method="post" action="/users/{{ user.id }}/ban">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <button class="btn btn-{{ 'outline-danger' if not user.is_banned else 'outline-success' }}">{{ '🚫 بن کردن' if not user.is_banned else '✅ رفع بن' }}</button>
+        </form>
+        <form method="post" action="/users/{{ user.id }}/admin">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <button class="btn btn-outline-dark">{{ '🛡 سلب ادمین' if user.is_admin else '🛡 ادمین کردن' }}</button>
+        </form>
+      </div>
+      <div class="col-12">
+        <form method="post" action="/users/{{ user.id }}/message" class="input-group">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <input name="text" class="form-control" placeholder="ارسال پیام به کاربر از طریق بات…">
+          <button class="btn btn-outline-primary">📨 ارسال</button>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-header">سفارش‌ها</div>
+  <div class="table-responsive">
+    <table class="table align-middle mb-0">
+      <thead><tr><th>#</th><th>پلن</th><th>مبلغ</th><th>وضعیت</th><th>انقضا</th><th>زمان</th><th></th></tr></thead>
+      <tbody>
+        {% for o in orders %}
+        <tr>
+          <td>{{ o.id }}</td>
+          <td>{{ o.plan.name if o.plan else '—' }}</td>
+          <td>{{ o.amount | money }}</td>
+          <td>{{ {'pending':'⏳ در انتظار','paid':'✅ پرداخت شده','delivered':'🟢 فعال','disabled':'⛔️ غیرفعال','failed':'⚠️ خطا','canceled':'🚫 لغو'}.get(o.status, o.status) }}</td>
+          <td>{{ o.expires_at | fdate if o.expires_at else '—' }}</td>
+          <td>{{ o.created_at | fdate }}</td>
+          <td><a class="btn btn-sm btn-outline-primary" href="/orders/{{ o.id }}">جزئیات</a></td>
+        </tr>
+        {% endfor %}
+        {% if not orders %}<tr><td colspan="7" class="text-center text-muted py-3">سفارشی ندارد</td></tr>{% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">پرداخت‌ها</div>
+  <div class="table-responsive">
+    <table class="table align-middle mb-0">
+      <thead><tr><th>#</th><th>نوع</th><th>مبلغ</th><th>وضعیت</th><th>Track ID</th><th>زمان</th></tr></thead>
+      <tbody>
+        {% for p in payments %}
+        <tr>
+          <td>{{ p.id }}</td>
+          <td>{{ {'online':'💳 آنلاین','topup':'👛 شارژ کیف پول','wallet':'💻 پرداخت با کیف پول'}.get(p.type, p.type) }}</td>
+          <td>{{ p.amount | money }}</td>
+          <td>{{ {'pending':'⏳ در انتظار','paid':'✅ موفق','canceled':'🚫 لغو','failed':'⚠️ ناموفق'}.get(p.status, p.status) }}</td>
+          <td dir="ltr">{{ p.track_id or '—' }}</td>
+          <td>{{ p.created_at | fdate }}</td>
+        </tr>
+        {% endfor %}
+        {% if not payments %}<tr><td colspan="6" class="text-center text-muted py-3">پرداختی ندارد</td></tr>{% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

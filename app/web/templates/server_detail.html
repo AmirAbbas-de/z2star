@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}سرور {{ server.name }}{% endblock %}
+{% block content %}
+<h4 class="mb-4">🖥 {{ server.name }}</h4>
+
+{% if error %}
+<div class="alert alert-danger">اتصال به پنل ناموفق: {{ error }}<br><small>آدرس پنل، نام کاربری، رمز و تنظیم SSL را بررسی کنید.</small></div>
+{% elif inbounds is not none %}
+<div class="alert alert-success">اتصال موفق بود — {{ inbounds | length }} اینباند پیدا شد.</div>
+{% endif %}
+
+{% if inbounds %}
+<div class="card mb-4">
+  <div class="card-header">اینباندهای پنل</div>
+  <div class="table-responsive">
+    <table class="table align-middle mb-0">
+      <thead><tr><th>ID</th><th>نام (Remark)</th><th>پروتکل</th><th>پورت</th><th>تعداد کلاینت</th></tr></thead>
+      <tbody>
+        {% for i in inbounds %}
+        <tr>
+          <td>{{ i.id }}</td>
+          <td>{{ i.remark }}</td>
+          <td>{{ i.protocol }}</td>
+          <td dir="ltr">{{ i.port }}</td>
+          <td>{{ i.clients }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+<div class="card">
+  <div class="card-header">ویرایش سرور</div>
+  <div class="card-body">
+    <form method="post" action="/servers/{{ server.id }}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <div class="row g-3">
+        <div class="col-md-6">
+          <label class="form-label">نام سرور</label>
+          <input name="name" class="form-control" value="{{ server.name }}" required>
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">آدرس پنل</label>
+          <input name="base_url" class="form-control" value="{{ server.base_url }}" required dir="ltr">
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">نام کاربری پنل</label>
+          <input name="username" class="form-control" value="{{ server.username }}" required dir="ltr">
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">رمز عبور پنل <span class="text-muted">(برای تغییر پر کنید)</span></label>
+          <input name="password" type="password" class="form-control" placeholder="••••••••" dir="ltr">
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">آدرس اتصال کاربران</label>
+          <input name="public_address" class="form-control" value="{{ server.public_address or '' }}" dir="ltr">
+        </div>
+        <div class="col-md-6">
+          <label class="form-label">آدرس پایه لینک اشتراک</label>
+          <input name="sub_base_url" class="form-control" value="{{ server.sub_base_url or '' }}" dir="ltr">
+        </div>
+        <div class="col-md-6 d-flex align-items-center gap-4">
+          <div class="form-check form-switch">
+            <input name="verify_ssl" class="form-check-input" type="checkbox" id="verifySsl" {{ 'checked' if server.verify_ssl }}>
+            <label class="form-check-label" for="verifySsl">بررسی SSL پنل</label>
+          </div>
+          <div class="form-check form-switch">
+            <input name="is_active" class="form-check-input" type="checkbox" id="isActive" {{ 'checked' if server.is_active }}>
+            <label class="form-check-label" for="isActive">فعال باشد</label>
+          </div>
+        </div>
+      </div>
+      <div class="mt-4 d-flex gap-2">
+        <button class="btn btn-primary">💾 ذخیره</button>
+        <a href="/servers" class="btn btn-outline-secondary">بازگشت</a>
+        <form method="post" action="/servers/{{ server.id }}/delete" onsubmit="return confirm('این سرور حذف شود؟')" class="ms-auto">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <button class="btn btn-outline-danger">🗑 حذف سرور</button>
+        </form>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
