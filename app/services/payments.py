@@ -463,7 +463,7 @@ async def admin_delete_client(session, order: Order) -> None:
     try:
         if order.client_uuid:
             try:
-                await panel.delete_client(int(plan.inbound_id), order.client_uuid)
+                await panel.delete_client(int(plan.inbound_id), order.client_uuid, email=order.remark)
             except XUIError as e:
                 if "not exist" not in str(e).lower():
                     raise
