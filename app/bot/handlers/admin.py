@@ -66,6 +66,7 @@ async def _stats_text() -> str:
 @router.message(Command("admin"))
 async def cmd_admin(message: Message):
     if not _is_admin(None, message.from_user.id):
+        await message.answer("این دستور فقط برای مدیران در دسترس است.")
         return
     await message.answer(await _stats_text())
 
@@ -73,8 +74,14 @@ async def cmd_admin(message: Message):
 @router.callback_query(F.data == "adm:refresh")
 async def cb_admin_refresh(cb: CallbackQuery):
     if not _is_admin(None, cb.from_user.id):
+        if cb.message is not None:
+            await cb.message.answer("این بخش فقط برای مدیران در دسترس است.")
         return
     try:
+        if cb.message is None:
+            return
         await cb.message.edit_text(await _stats_text())
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("admin refresh failed: %s", exc.__class__.__name__)
+        if cb.message is not None:
+            await cb.message.answer("به‌روزرسانی آمار ناموفق بود؛ لطفا دوباره تلاش کنید.")
