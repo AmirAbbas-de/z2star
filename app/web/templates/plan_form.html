@@ -12,20 +12,54 @@
     <div class="col-md-3"><label for="traffic" class="form-label">حجم (گیگابایت)</label><input id="traffic" name="traffic_gb" type="number" min="0" class="form-control" value="{{ plan.traffic_gb if plan else 10 }}"><div class="form-text">صفر یعنی نامحدود.</div></div>
     <div class="col-md-3"><label for="limitIp" class="form-label">تعداد دستگاه</label><input id="limitIp" name="limit_ip" type="number" min="0" class="form-control" value="{{ plan.limit_ip if plan else 2 }}"></div>
     <div class="col-md-3"><label for="sortOrder" class="form-label">ترتیب نمایش</label><input id="sortOrder" name="sort_order" type="number" class="form-control" value="{{ plan.sort_order if plan else 0 }}"></div>
-    <div class="col-md-3 d-flex align-items-end"><div class="form-check form-switch"><input name="is_active" class="form-check-input" type="checkbox" id="isActive" {{ 'checked' if not plan or plan.is_active }}><label class="form-check-label" for="isActive">پلن فعال باشد</label></div></div>
-    <div class="col-md-6"><label for="serverSelect" class="form-label">سرور *</label><select name="server_id" id="serverSelect" class="form-select" required><option value="">— انتخاب سرور —</option>{% for s in servers %}<option value="{{ s.id }}" {{ 'selected' if plan and plan.server_id == s.id }}>{{ s.name }}</option>{% endfor %}</select></div>
-    <div class="col-md-6"><label for="inboundSelect" class="form-label">اینباند *</label><select name="inbound_id" id="inboundSelect" class="form-select" required><option value="">— اول سرور را انتخاب کنید —</option>{% if plan %}<option value="{{ plan.inbound_id }}" selected>اینباند فعلی: {{ plan.inbound_id }}</option>{% endif %}</select><div class="form-text">لیست اینباندها از پنل 3x-ui خوانده می‌شود.</div></div>
+    <div class="col-md-6 d-flex flex-wrap align-items-end gap-3">
+      <div class="form-check form-switch"><input name="is_active" class="form-check-input" type="checkbox" id="isActive" {{ 'checked' if not plan or plan.is_active }}><label class="form-check-label" for="isActive">پلن فعال باشد</label></div>
+      <div class="form-check form-switch"><input name="auto_pick" class="form-check-input" type="checkbox" id="autoPick" {{ 'checked' if plan and plan.auto_pick }}><label class="form-check-label" for="autoPick">انتخاب کم‌بارترین اینباند</label></div>
+    </div>
+    <div class="col-md-6"><label for="serverSelect" class="form-label">سرور اصلی *</label><select name="server_id" id="serverSelect" class="form-select" required><option value="">— انتخاب سرور —</option>{% for s in servers %}<option value="{{ s.id }}" {{ 'selected' if plan and plan.server_id == s.id }}>{{ s.name }}</option>{% endfor %}</select></div>
+    <div class="col-md-6"><label for="inboundSelect" class="form-label">اینباند اصلی *</label><select name="inbound_id" id="inboundSelect" class="form-select" required><option value="">— اول سرور را انتخاب کنید —</option>{% if plan %}<option value="{{ plan.inbound_id }}" selected>اینباند فعلی: {{ plan.inbound_id }}</option>{% endif %}</select><div class="form-text">لیست اینباندها از پنل 3x-ui خوانده می‌شود.</div></div>
     <div class="col-12"><label for="description" class="form-label">توضیحات برای کاربر</label><textarea id="description" name="description" class="form-control" rows="3">{{ plan.description if plan else '' }}</textarea></div>
   </div><div class="mt-4 setting-actions"><button class="btn btn-primary" type="submit"><i class="ti ti-device-floppy" aria-hidden="true"></i>ذخیره پلن</button><a href="/plans" class="btn btn-outline-secondary">انصراف</a></div>
 </form></div></div>
+{% if plan %}
+<div class="card mt-4">
+  <div class="card-header"><i class="ti ti-server ms-2" aria-hidden="true"></i>اینباندهای پلن (فروش چندسروره)</div>
+  <div class="card-body">
+    {% if targets %}<div class="table-responsive mb-3"><table class="table table-sm align-middle mb-0"><thead><tr><th>#</th><th>سرور</th><th>اینباند</th><th>عملیات</th></tr></thead><tbody>
+      {% for target in targets %}<tr><td>{{ loop.index }}</td><td>{{ target_servers.get(target.server_id).name if target_servers.get(target.server_id) else target.server_id }}</td><td dir="ltr">{{ target.inbound_id }}</td><td><form method="post" action="/plans/{{ plan.id }}/targets/{{ target.id }}/delete" onsubmit="return confirm('این اینباند از پلن حذف شود؟')"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="btn btn-sm btn-outline-danger" type="submit">حذف</button></form></td></tr>{% endfor %}
+    </tbody></table></div>{% else %}<div class="alert alert-warning">هنوز اینباندی ثبت نشده؛ با ذخیره فرم بالا، اینباند اصلی اضافه می‌شود.</div>{% endif %}
+    <form method="post" action="/plans/{{ plan.id }}/targets" class="row g-2 align-items-end">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <div class="col-md-4"><label for="targetServerSelect" class="form-label">سرور</label><select name="server_id" id="targetServerSelect" class="form-select" required><option value="">— انتخاب سرور —</option>{% for s in servers %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}</select></div>
+      <div class="col-md-4"><label for="targetInboundSelect" class="form-label">اینباند</label><select name="inbound_id" id="targetInboundSelect" class="form-select" required><option value="">— اول سرور را انتخاب کنید —</option></select></div>
+      <div class="col-md-4"><button class="btn btn-outline-primary" type="submit">➕ افزودن اینباند</button></div>
+    </form>
+    <div class="form-text mt-2">با روشن کردن «انتخاب کم‌بارترین اینباند»، برای هر خرید کم‌بارترین اینباند انتخاب می‌شود و در صورت قطع بودن یک سرور، بعدی امتحان می‌شود.</div>
+  </div>
+</div>
+{% endif %}
 {% endblock %}
 {% block scripts %}<script>
+const setInboundOptions = (selectEl, items, placeholder) => {
+  selectEl.replaceChildren(new Option(placeholder, ''));
+  items.forEach((item) => selectEl.add(new Option(`${item.remark} (${item.protocol}:${item.port})`, item.id)));
+};
+async function loadInbounds(serverId, selectEl) {
+  setInboundOptions(selectEl, [], serverId ? 'در حال دریافت…' : 'اول سرور را انتخاب کنید');
+  if (!serverId) return;
+  try {
+    const response = await fetch(`/servers/${serverId}/inbounds`);
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.message);
+    setInboundOptions(selectEl, data.inbounds, 'انتخاب اینباند');
+  } catch (error) {
+    setInboundOptions(selectEl, [], 'خطا در دریافت اینباندها');
+  }
+}
 const serverSelect = document.getElementById('serverSelect');
 const inboundSelect = document.getElementById('inboundSelect');
-const setOptions = (items, placeholder) => { inboundSelect.replaceChildren(); const first = new Option(placeholder, ''); inboundSelect.add(first); items.forEach((item) => inboundSelect.add(new Option(`${item.remark} (${item.protocol}:${item.port})`, item.id))); };
-serverSelect.addEventListener('change', async () => {
-  const sid = serverSelect.value; setOptions([], sid ? 'در حال دریافت…' : 'اول سرور را انتخاب کنید'); if (!sid) return;
-  try { const res = await fetch(`/servers/${sid}/inbounds`); const data = await res.json(); if (!data.ok) throw new Error(data.message); setOptions(data.inbounds, 'انتخاب اینباند'); }
-  catch (error) { setOptions([], 'خطا در دریافت اینباندها'); }
-});
+if (serverSelect && inboundSelect) serverSelect.addEventListener('change', () => loadInbounds(serverSelect.value, inboundSelect));
+const targetServerSelect = document.getElementById('targetServerSelect');
+const targetInboundSelect = document.getElementById('targetInboundSelect');
+if (targetServerSelect && targetInboundSelect) targetServerSelect.addEventListener('change', () => loadInbounds(targetServerSelect.value, targetInboundSelect));
 </script>{% endblock %}

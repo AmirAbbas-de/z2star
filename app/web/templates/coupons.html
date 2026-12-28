@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_header, status_badge, empty_state %}
+{% block title %}کدهای تخفیف{% endblock %}
+{% block content %}
+{{ page_header('کدهای تخفیف', 'ساخت کد درصدی یا مبلغ ثابت، محدودیت استفاده و تاریخ انقضا', 'tags') }}
+<div class="card mb-4">
+  <div class="card-header"><i class="ti ti-plus ms-2" aria-hidden="true"></i>ساخت کد جدید</div>
+  <div class="card-body">
+    <form method="post" action="/coupons/new" class="row g-3">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <div class="col-sm-6 col-lg-2">
+        <label for="couponCode" class="form-label">کد *</label>
+        <input id="couponCode" name="code" class="form-control text-uppercase" dir="ltr" maxlength="32" required placeholder="WELCOME10">
+      </div>
+      <div class="col-sm-6 col-lg-2">
+        <label for="couponPercent" class="form-label">درصد تخفیف</label>
+        <input id="couponPercent" name="percent" type="number" min="0" max="100" class="form-control" placeholder="10">
+      </div>
+      <div class="col-sm-6 col-lg-2">
+        <label for="couponFixed" class="form-label">یا مبلغ ثابت (تومان)</label>
+        <input id="couponFixed" name="fixed_amount" type="number" min="0" class="form-control" placeholder="20000">
+      </div>
+      <div class="col-sm-6 col-lg-2">
+        <label for="couponMaxUses" class="form-label">حداکثر استفاده</label>
+        <input id="couponMaxUses" name="max_uses" type="number" min="0" class="form-control" value="0">
+        <div class="form-text">صفر یعنی نامحدود.</div>
+      </div>
+      <div class="col-sm-6 col-lg-2">
+        <label for="couponExpiry" class="form-label">تاریخ انقضا</label>
+        <input id="couponExpiry" name="expires_at" type="date" class="form-control">
+      </div>
+      <div class="col-sm-6 col-lg-2 d-flex flex-column justify-content-end gap-2">
+        <div class="form-check form-switch">
+          <input name="is_active" class="form-check-input" type="checkbox" id="couponActive" checked>
+          <label class="form-check-label" for="couponActive">فعال باشد</label>
+        </div>
+        <button class="btn btn-primary" type="submit"><i class="ti ti-plus" aria-hidden="true"></i>افزودن کد</button>
+      </div>
+    </form>
+  </div>
+</div>
+<div class="card">
+  {% if coupons %}<div class="table-responsive"><table class="table table-hover align-middle mb-0">
+    <thead><tr><th>کد</th><th>تخفیف</th><th>استفاده</th><th>حداکثر</th><th>انقضا</th><th>وضعیت</th><th>عملیات</th></tr></thead>
+    <tbody>
+      {% for c in coupons %}<tr>
+        <td><code dir="ltr">{{ c.code }}</code></td>
+        <td>{% if c.percent > 0 %}{{ c.percent }}٪{% else %}{{ c.fixed_amount | money }}{% endif %}</td>
+        <td>{{ c.used_count }}</td>
+        <td>{{ c.max_uses if c.max_uses > 0 else 'نامحدود' }}</td>
+        <td>{{ c.expires_at | fdate if c.expires_at else '—' }}</td>
+        <td>{{ status_badge('delivered' if c.is_active else 'disabled') }}</td>
+        <td class="text-nowrap coupon-actions">
+          <form method="post" action="/coupons/{{ c.id }}/toggle" class="d-inline">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <button class="btn btn-sm btn-outline-{{ 'secondary' if c.is_active else 'success' }}" type="submit">{{ 'غیرفعال' if c.is_active else 'فعال' }}</button>
+          </form>
+          <form method="post" action="/coupons/{{ c.id }}/delete" class="d-inline" onsubmit="return confirm('این کد حذف شود؟')">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <button class="btn btn-sm btn-outline-danger" type="submit"><i class="ti ti-trash" aria-hidden="true"></i>حذف</button>
+          </form>
+        </td>
+      </tr>{% endfor %}
+    </tbody>
+  </table></div>{% else %}{{ empty_state('tags', 'کد تخفیفی ساخته نشده است', 'با فرم بالا اولین کد تخفیف را بسازید.') }}{% endif %}
+</div>
+{% endblock %}

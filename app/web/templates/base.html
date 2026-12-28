@@ -34,6 +34,7 @@
       <a class="nav-link {{ 'active' if p.startswith('/orders') }}" href="/orders"><i class="ti ti-package" aria-hidden="true"></i><span>سفارش‌ها</span></a>
       <a class="nav-link {{ 'active' if p.startswith('/subscriptions') }}" href="/subscriptions"><i class="ti ti-circle-check" aria-hidden="true"></i><span>اشتراک‌های فعال</span></a>
       <a class="nav-link {{ 'active' if p.startswith('/payments') or p.startswith('/wallet') }}" href="/payments"><i class="ti ti-credit-card" aria-hidden="true"></i><span>تراکنش‌ها و کیف پول</span></a>
+      <a class="nav-link {{ 'active' if p.startswith('/coupons') }}" href="/coupons"><i class="ti ti-ticket" aria-hidden="true"></i><span>کدهای تخفیف</span></a>
       <a class="nav-link {{ 'active' if p.startswith('/gateways') }}" href="/gateways"><i class="ti ti-api" aria-hidden="true"></i><span>درگاه‌های پرداخت</span></a>
       <a class="nav-link {{ 'active' if p.startswith('/reports') }}" href="/reports"><i class="ti ti-chart-line" aria-hidden="true"></i><span>گزارش‌ها</span></a>
       <div class="nav-caption nav-caption-spaced">ربات و سیستم</div>
@@ -50,7 +51,7 @@
   <main class="content">
     <header class="topbar">
       <button class="icon-btn sidebar-toggle" type="button" aria-label="باز کردن منو" aria-controls="sidebar" data-sidebar-toggle><i class="ti ti-menu-2" aria-hidden="true"></i></button>
-      <div class="topbar-heading"><span>پنل مدیریت</span><strong>{{ {'dashboard':'داشبورد','plans':'مدیریت پلن‌ها','servers':'سرورها و اینباندها','users':'کاربران','orders':'سفارش‌ها','subscriptions':'اشتراک‌های فعال','payments':'تراکنش‌ها','gateways':'درگاه‌های پرداخت','reports':'گزارش‌ها','broadcast':'پیام همگانی','settings':'تنظیمات سیستم'}.get(page, 'مدیریت فروشگاه') }}</strong></div>
+      <div class="topbar-heading"><span>پنل مدیریت</span><strong>{{ {'dashboard':'داشبورد','plans':'مدیریت پلن‌ها','servers':'سرورها و اینباندها','users':'کاربران','orders':'سفارش‌ها','subscriptions':'اشتراک‌های فعال','payments':'تراکنش‌ها','coupons':'کدهای تخفیف','gateways':'درگاه‌های پرداخت','reports':'گزارش‌ها','broadcast':'پیام همگانی','settings':'تنظیمات سیستم'}.get(page, 'مدیریت فروشگاه') }}</strong></div>
       <div class="topbar-actions"><span class="system-status"><i class="ti ti-circle-check" aria-hidden="true"></i>سیستم فعال</span><a class="icon-btn" href="/settings" aria-label="تنظیمات" title="تنظیمات"><i class="ti ti-settings" aria-hidden="true"></i></a></div>
     </header>
     <div class="page-container">

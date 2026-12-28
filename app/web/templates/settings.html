@@ -3,18 +3,63 @@
 {% block title %}تنظیمات سیستم{% endblock %}
 {% block content %}
 {{ page_header('تنظیمات سیستم', 'فروشگاه، پشتیبانی، درگاه پرداخت و محدودیت‌ها', 'settings', '<a href="/settings/bot-appearance" class="btn btn-outline-primary"><i class="ti ti-robot" aria-hidden="true"></i>ظاهر ربات</a>') }}
-<form method="post" action="/settings"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="row g-4">
-  <div class="col-lg-6"><div class="card h-100"><div class="card-header"><i class="ti ti-store ms-2" aria-hidden="true"></i>فروشگاه و خوش‌آمدگویی</div><div class="card-body">
-    <div class="mb-3"><label for="shop_name" class="form-label">نام فروشگاه</label><input id="shop_name" name="shop_name" class="form-control" value="{{ values.shop_name }}" maxlength="100" required></div>
-    <div class="mb-3"><label for="welcome_message" class="form-label">پیام خوش‌آمد سفارشی</label><textarea id="welcome_message" name="welcome_message" class="form-control" rows="4" placeholder="خالی = پیام پیش‌فرض">{{ values.welcome_message }}</textarea><div class="form-text">برای تصویر و پیش‌نمایش، به بخش ظاهر ربات بروید.</div></div>
-    <div class="mb-3"><label for="support_username" class="form-label">یوزرنیم پشتیبانی (بدون @)</label><input id="support_username" name="support_username" class="form-control" dir="ltr" value="{{ values.support_username }}"></div>
-    <div><label for="referral_percent" class="form-label">درصد پورسانت معرفی دوستان</label><input id="referral_percent" name="referral_percent" type="number" min="0" max="100" class="form-control" value="{{ values.referral_percent }}"></div>
-  </div></div></div>
-  <div class="col-lg-6"><div class="card h-100"><div class="card-header"><i class="ti ti-credit-card ms-2" aria-hidden="true"></i>درگاه زیبال</div><div class="card-body">
-    <div class="mb-3"><label for="zibal_merchant" class="form-label">مرچنت کد زیبال</label><input id="zibal_merchant" name="zibal_merchant" class="form-control" dir="ltr" value="{{ values.zibal_merchant }}"><div class="form-text">مرچنت <b>zibal</b> یعنی حالت آزمایشی (سندباکس).</div></div>
-    <div class="form-check form-switch mb-3"><input name="zibal_test_mode" class="form-check-input" type="checkbox" id="testMode" {{ 'checked' if values.zibal_test_mode == '1' }}><label class="form-check-label" for="testMode">حالت آزمایشی (پرداخت واقعی انجام نمی‌شود)</label></div>
-    <div><label for="min_topup" class="form-label">حداقل مبلغ شارژ کیف پول (تومان)</label><input id="min_topup" name="min_topup" type="number" min="1000" class="form-control" value="{{ values.min_topup }}"></div>
-  </div></div></div>
-  <div class="col-12"><div class="alert alert-info mb-0"><i class="ti ti-link ms-2" aria-hidden="true"></i><b>آدرس کال‌بک زیبال:</b> <code dir="ltr">{{ base_url }}/payment/callback</code><hr class="my-2">این آدرس باید با HTTPS در دسترس باشد؛ callback به‌تنهایی اعتبار پرداخت نیست و همیشه verify انجام می‌شود.</div></div>
-</div><div class="mt-4"><button class="btn btn-primary" type="submit"><i class="ti ti-device-floppy" aria-hidden="true"></i>ذخیره تنظیمات</button></div></form>
+<form method="post" action="/settings">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <div class="row g-4">
+    <div class="col-lg-6"><div class="card h-100"><div class="card-header"><i class="ti ti-store ms-2" aria-hidden="true"></i>فروشگاه و خوش‌آمدگویی</div><div class="card-body">
+      <div class="mb-3"><label for="shop_name" class="form-label">نام فروشگاه</label><input id="shop_name" name="shop_name" class="form-control" value="{{ values.shop_name }}" maxlength="100" required></div>
+      <div class="mb-3"><label for="welcome_message" class="form-label">پیام خوش‌آمد سفارشی</label><textarea id="welcome_message" name="welcome_message" class="form-control" rows="4" placeholder="خالی = پیام پیش‌فرض">{{ values.welcome_message }}</textarea><div class="form-text">برای تصویر و پیش‌نمایش، به بخش ظاهر ربات بروید.</div></div>
+      <div class="mb-3"><label for="support_username" class="form-label">یوزرنیم پشتیبانی (بدون @)</label><input id="support_username" name="support_username" class="form-control" dir="ltr" value="{{ values.support_username }}"></div>
+      <div class="mb-3"><label for="referral_percent" class="form-label">درصد پورسانت معرفی دوستان</label><input id="referral_percent" name="referral_percent" type="number" min="0" max="100" class="form-control" value="{{ values.referral_percent }}"></div>
+      <div><label for="force_channel" class="form-label">کانال اجباری (یوزرنیم بدون @)</label><input id="force_channel" name="force_channel" class="form-control" dir="ltr" value="{{ values.force_channel }}" placeholder="mychannel"><div class="form-text">اگر پر شود، کاربر باید عضو این کانال شود تا از بات استفاده کند؛ بات باید دسترسی خواندن اعضای کانال را داشته باشد.</div></div>
+    </div></div></div>
+    <div class="col-lg-6"><div class="card h-100"><div class="card-header"><i class="ti ti-credit-card ms-2" aria-hidden="true"></i>درگاه زیبال</div><div class="card-body">
+      <div class="mb-3"><label for="zibal_merchant" class="form-label">مرچنت کد زیبال</label><input id="zibal_merchant" name="zibal_merchant" class="form-control" dir="ltr" value="{{ values.zibal_merchant }}"><div class="form-text">مرچنت <b>zibal</b> یعنی حالت آزمایشی (سندباکس).</div></div>
+      <div class="form-check form-switch mb-3"><input name="zibal_test_mode" class="form-check-input" type="checkbox" id="testMode" {{ 'checked' if values.zibal_test_mode == '1' }}><label class="form-check-label" for="testMode">حالت آزمایشی (پرداخت واقعی انجام نمی‌شود)</label></div>
+      <div><label for="min_topup" class="form-label">حداقل مبلغ شارژ کیف پول (تومان)</label><input id="min_topup" name="min_topup" type="number" min="1000" class="form-control" value="{{ values.min_topup }}"></div>
+    </div></div></div>
+    <div class="col-12"><div class="alert alert-info mb-0"><i class="ti ti-link ms-2" aria-hidden="true"></i><b>آدرس کال‌بک زیبال:</b> <code dir="ltr">{{ base_url }}/payment/callback</code><hr class="my-2">این آدرس باید با HTTPS در دسترس باشد؛ callback به‌تنهایی اعتبار پرداخت نیست و همیشه verify انجام می‌شود.</div></div>
+  </div>
+  <div class="mt-4 setting-actions"><button class="btn btn-primary" type="submit"><i class="ti ti-device-floppy" aria-hidden="true"></i>ذخیره تنظیمات</button></div>
+</form>
+
+<div class="card mt-4">
+  <div class="card-header"><i class="ti ti-gift ms-2" aria-hidden="true"></i>اشتراک آزمایشی رایگان</div>
+  <div class="card-body">
+    <form method="post" action="/settings/trial" class="row g-3">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <div class="col-sm-6 col-lg-2 d-flex align-items-end">
+        <div class="form-check form-switch">
+          <input name="enabled" class="form-check-input" type="checkbox" id="trialEnabled" {{ 'checked' if values.trial_enabled == '1' }}>
+          <label class="form-check-label" for="trialEnabled">فعال باشد</label>
+        </div>
+      </div>
+      <div class="col-sm-6 col-lg-2"><label for="trialTraffic" class="form-label">حجم (گیگابایت)</label><input id="trialTraffic" name="traffic_gb" type="number" min="0" class="form-control" value="{{ trial_plan.traffic_gb if trial_plan else 1 }}"></div>
+      <div class="col-sm-6 col-lg-2"><label for="trialHours" class="form-label">مدت (ساعت)</label><input id="trialHours" name="duration_hours" type="number" min="1" class="form-control" value="{{ trial_plan.duration_hours if trial_plan and trial_plan.duration_hours else 2 }}"></div>
+      <div class="col-sm-6 col-lg-3"><label for="trialServerSelect" class="form-label">سرور</label><select name="server_id" id="trialServerSelect" class="form-select"><option value="">— انتخاب سرور —</option>{% for s in servers %}<option value="{{ s.id }}" {{ 'selected' if trial_plan and trial_plan.server_id == s.id }}>{{ s.name }}</option>{% endfor %}</select></div>
+      <div class="col-sm-6 col-lg-3"><label for="trialInboundSelect" class="form-label">اینباند</label><select name="inbound_id" id="trialInboundSelect" class="form-select"><option value="">— اول سرور را انتخاب کنید —</option>{% if trial_plan %}<option value="{{ trial_plan.inbound_id }}" selected>اینباند فعلی: {{ trial_plan.inbound_id }}{% if trial_plan.server %} ({{ trial_plan.server.name }}){% endif %}</option>{% endif %}</select></div>
+      <div class="col-12 setting-actions"><button class="btn btn-primary" type="submit"><i class="ti ti-device-floppy" aria-hidden="true"></i>ذخیره اشتراک آزمایشی</button><small class="text-muted">هر کاربر فقط یک بار می‌تواند استفاده کند؛ مدت و حجم قابل تنظیم است.</small></div>
+    </form>
+  </div>
+</div>
 {% endblock %}
+{% block scripts %}<script>
+const trialServer = document.getElementById('trialServerSelect');
+const trialInbound = document.getElementById('trialInboundSelect');
+if (trialServer && trialInbound) {
+  trialServer.addEventListener('change', async () => {
+    const sid = trialServer.value;
+    trialInbound.replaceChildren(new Option(sid ? 'در حال دریافت…' : 'اول سرور را انتخاب کنید', ''));
+    if (!sid) return;
+    try {
+      const response = await fetch(`/servers/${sid}/inbounds`);
+      const data = await response.json();
+      if (!data.ok) throw new Error(data.message);
+      trialInbound.replaceChildren(new Option('انتخاب اینباند', ''));
+      data.inbounds.forEach((item) => trialInbound.add(new Option(`${item.remark} (${item.protocol}:${item.port})`, item.id)));
+    } catch (error) {
+      trialInbound.replaceChildren(new Option('خطا در دریافت اینباندها', ''));
+    }
+  });
+}
+</script>{% endblock %}
