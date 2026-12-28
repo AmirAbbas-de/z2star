@@ -12,8 +12,31 @@ BTN_REFERRAL = "👥 معرفی به دوستان"
 BTN_SUPPORT = "📞 پشتیبانی"
 BTN_HELP = "ℹ️ راهنما"
 BTN_CANCEL = "❌ انصراف"
+BTN_TRIAL = "🎁 اشتراک آزمایشی رایگان"
+BTN_COUPON = "🎟 کد تخفیف"
+BTN_FORCE_CHECK = "✅ عضو شدم، بررسی کن"
 
 MAIN_MENU = [[BTN_BUY, BTN_MY_SUBS], [BTN_WALLET, BTN_REFERRAL], [BTN_SUPPORT, BTN_HELP]]
+
+TRIAL_OFF = "فعلا اشتراک آزمایشی غیرفعال است."
+TRIAL_USED = "⚠️ هر کاربر فقط یک بار می‌تواند اشتراک آزمایشی بگیرد و شما قبلا استفاده کرده‌اید."
+COUPON_PROMPT = (
+    "🎟 <b>کد تخفیف</b>\n\n"
+    "کد تخفیف خود را ارسال کنید.\n"
+    "اگر کد ندارید، «❌ انصراف» را بزنید و از دکمه‌های پرداخت استفاده کنید."
+)
+COUPON_APPLIED = "✅ کد تخفیف با موفقیت اعمال شد!"
+
+FORCE_STILL = "❌ هنوز عضو کانال نشده‌اید. اول عضو شوید و دوباره تلاش کنید."
+FORCE_CHECK_ERROR = "⚠️ بررسی عضویت کانال فعلا ممکن نیست؛ لطفا کمی بعد دوباره تلاش کنید."
+
+
+def force_join(channel: str) -> str:
+    return (
+        f"⚠️ برای استفاده از ربات، اول باید عضو کانال <b>@{esc(channel)}</b> شوید.\n\n"
+        "پس از عضویت، دکمه «بررسی» را بزنید. 👇"
+    )
+
 
 CHOOSE_PLAN = "🛒 <b>یکی از پلن‌های زیر را انتخاب کنید:</b>"
 NO_PLANS = "فعلا پلن فعالی برای فروش وجود ندارد. بعدا سر بزنید 🙏"
@@ -47,17 +70,30 @@ def plan_row(name: str, price: int, duration_days: int, traffic_gb: int) -> str:
     return f"{esc(name)} · {duration_days} روز · {traffic} · {price:,} تومان"
 
 
-def plan_detail(name: str, description: str, price: int, duration_days: int, traffic_gb: int, limit_ip: int, balance: int) -> str:
+def plan_detail(
+    name: str,
+    description: str,
+    price: int,
+    duration_days: int,
+    traffic_gb: int,
+    limit_ip: int,
+    balance: int,
+    discount: int = 0,
+    duration_hours: int | None = None,
+) -> str:
     traffic = f"{traffic_gb} گیگابایت" if traffic_gb > 0 else "نامحدود"
     ip = f"{limit_ip} دستگاه" if limit_ip > 0 else "نامحدود"
+    duration_txt = f"{duration_hours} ساعت" if duration_hours else f"{duration_days} روز"
     text = (
         f"📦 <b>{esc(name)}</b>\n\n"
         f"💰 قیمت: <b>{price:,} تومان</b>\n"
-        f"📅 مدت اعتبار: <b>{duration_days} روز</b>\n"
+        f"📅 مدت اعتبار: <b>{duration_txt}</b>\n"
         f"📊 حجم: <b>{traffic}</b>\n"
         f"🔐 تعداد دستگاه: <b>{ip}</b>\n"
         f"👛 موجودی کیف پول شما: <b>{balance:,} تومان</b>"
     )
+    if discount > 0:
+        text += f"\n🎟 تخفیف: <b>{discount:,} تومان</b> → قابل پرداخت: <b>{price - discount:,} تومان</b>"
     if description:
         text += f"\n\n📝 {esc(description)}"
     return text

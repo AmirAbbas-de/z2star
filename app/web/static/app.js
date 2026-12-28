@@ -11,6 +11,12 @@
     toggle.addEventListener('click', () => setSidebar(!body.classList.contains('sidebar-open')));
   }
   if (close) close.addEventListener('click', () => setSidebar(false));
+  document.querySelectorAll('.sidebar .nav-link').forEach((link) => {
+    link.addEventListener('click', () => setSidebar(false));
+  });
+  window.addEventListener('resize', () => {
+    if (window.innerWidth > 991) setSidebar(false);
+  });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') setSidebar(false);
   });

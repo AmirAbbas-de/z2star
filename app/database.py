@@ -33,11 +33,41 @@ class Base(DeclarativeBase):
     pass
 
 
+# create_all برای جدول‌های موجود ستون جدید نمی‌سازد. این ستون‌ها فقط برای
+# بازیابی قابلیت‌های آزمایشی/تخفیف اضافه شده‌اند و داده‌های موجود را حفظ می‌کنند.
+_MIGRATE_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    "plans": [
+        ("duration_hours", "INTEGER"),
+        ("is_trial", "BOOLEAN DEFAULT 0"),
+        ("auto_pick", "BOOLEAN DEFAULT 0"),
+    ],
+    "orders": [
+        ("discount", "INTEGER DEFAULT 0"),
+        ("coupon_code", "VARCHAR(32)"),
+        ("is_trial", "BOOLEAN DEFAULT 0"),
+        ("server_id", "INTEGER"),
+        ("inbound_id", "INTEGER"),
+    ],
+}
+
+
+async def _automigrate_sqlite(conn) -> None:
+    if engine.dialect.name != "sqlite":
+        return
+    for table, columns in _MIGRATE_COLUMNS.items():
+        result = await conn.exec_driver_sql(f"PRAGMA table_info({table})")
+        existing = {row[1] for row in result.fetchall()}
+        for name, ddl in columns:
+            if name not in existing:
+                await conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+
 async def init_db() -> None:
     from app import models  # noqa: F401  (import برای ثبت مدل‌ها)
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await _automigrate_sqlite(conn)
 
 
 @contextlib.asynccontextmanager

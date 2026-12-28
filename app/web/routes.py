@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
 from app import texts
 from app.config import (
+    TZ,
     fmt_date,
     fmt_money,
     local_day_start_utc,
@@ -22,9 +24,11 @@ from app.config import (
 from app.database import get_session
 from app.models import (
     DEFAULT_SETTINGS,
+    Coupon,
     Order,
     Payment,
     Plan,
+    PlanTarget,
     Server,
     User,
     get_setting,
@@ -50,6 +54,7 @@ PROTECTED_PREFIXES = (
     "users",
     "orders",
     "payments",
+    "coupons",
     "subscriptions",
     "inbounds",
     "wallet",
@@ -263,10 +268,14 @@ async def plan_new_submit(request: Request):
             server_id=int(form.get("server_id") or 0),
             inbound_id=int(form.get("inbound_id") or 0),
             limit_ip=int(form.get("limit_ip") or 0),
+            auto_pick=form.get("auto_pick") == "on",
             is_active=form.get("is_active") == "on",
             sort_order=int(form.get("sort_order") or 0),
         )
         session.add(plan)
+        await session.flush()
+        if plan.server_id and plan.inbound_id:
+            session.add(PlanTarget(plan_id=plan.id, server_id=plan.server_id, inbound_id=plan.inbound_id, sort_order=0))
         await session.commit()
     flash(request, "پلن ساخته شد")
     return RedirectResponse("/plans", status_code=303)
@@ -275,12 +284,28 @@ async def plan_new_submit(request: Request):
 @router.get("/plans/{plan_id}", response_class=HTMLResponse)
 async def plan_edit_page(request: Request, plan_id: int):
     async with get_session() as session:
-        plan = await session.get(Plan, plan_id)
+        plan = (
+            await session.execute(
+                select(Plan).where(Plan.id == plan_id).options(selectinload(Plan.targets))
+            )
+        ).scalar_one_or_none()
         servers = (await session.execute(select(Server).where(Server.is_active == True))).scalars().all()  # noqa: E712
+        target_servers = {
+            target.server_id: await session.get(Server, target.server_id)
+            for target in (plan.targets if plan else [])
+        }
     if plan is None:
         flash(request, "پلن یافت نشد", "danger")
         return RedirectResponse("/plans", status_code=303)
-    return await render(request, "plan_form.html", page="plans", plan=plan, servers=servers)
+    return await render(
+        request,
+        "plan_form.html",
+        page="plans",
+        plan=plan,
+        servers=servers,
+        targets=plan.targets,
+        target_servers=target_servers,
+    )
 
 
 @router.post("/plans/{plan_id}")
@@ -299,11 +324,75 @@ async def plan_edit_submit(request: Request, plan_id: int):
         plan.server_id = int(form.get("server_id") or plan.server_id)
         plan.inbound_id = int(form.get("inbound_id") or plan.inbound_id)
         plan.limit_ip = int(form.get("limit_ip") or 0)
+        plan.auto_pick = form.get("auto_pick") == "on"
         plan.is_active = form.get("is_active") == "on"
         plan.sort_order = int(form.get("sort_order") or 0)
+        count = (
+            await session.execute(select(func.count(PlanTarget.id)).where(PlanTarget.plan_id == plan.id))
+        ).scalar_one()
+        if count == 0 and plan.server_id and plan.inbound_id:
+            session.add(PlanTarget(plan_id=plan.id, server_id=plan.server_id, inbound_id=plan.inbound_id, sort_order=0))
         await session.commit()
     flash(request, "پلن ویرایش شد")
     return RedirectResponse("/plans", status_code=303)
+
+
+@router.post("/plans/{plan_id}/targets")
+async def plan_target_add(request: Request, plan_id: int):
+    form = await checked_form(request)
+    try:
+        server_id = int(str(form.get("server_id", "") or 0).strip())
+        inbound_id = int(str(form.get("inbound_id", "") or 0).strip())
+    except (TypeError, ValueError):
+        server_id = inbound_id = 0
+    async with get_session() as session:
+        plan = await session.get(Plan, plan_id)
+        server = await session.get(Server, server_id) if server_id else None
+        if plan is None:
+            flash(request, "پلن یافت نشد", "danger")
+            return RedirectResponse("/plans", status_code=303)
+        if not server_id or not inbound_id or server is None or not server.is_active:
+            flash(request, "سرور فعال و اینباند معتبر را انتخاب کنید", "warning")
+            return RedirectResponse(f"/plans/{plan_id}", status_code=303)
+        duplicate = (
+            await session.execute(
+                select(PlanTarget.id).where(
+                    PlanTarget.plan_id == plan_id,
+                    PlanTarget.server_id == server_id,
+                    PlanTarget.inbound_id == inbound_id,
+                )
+            )
+        ).first()
+        if duplicate:
+            flash(request, "این اینباند قبلا به پلن اضافه شده است", "warning")
+            return RedirectResponse(f"/plans/{plan_id}", status_code=303)
+        order = (
+            await session.execute(select(func.count(PlanTarget.id)).where(PlanTarget.plan_id == plan_id))
+        ).scalar_one()
+        session.add(PlanTarget(plan_id=plan_id, server_id=server_id, inbound_id=inbound_id, sort_order=order))
+        await session.commit()
+    flash(request, "اینباند به پلن اضافه شد؛ با انتخاب خودکار کم‌بارترین اینباند استفاده می‌شود")
+    return RedirectResponse(f"/plans/{plan_id}", status_code=303)
+
+
+@router.post("/plans/{plan_id}/targets/{target_id}/delete")
+async def plan_target_delete(request: Request, plan_id: int, target_id: int):
+    await checked_form(request)
+    async with get_session() as session:
+        target = await session.get(PlanTarget, target_id)
+        if target is None or target.plan_id != plan_id:
+            flash(request, "تارگت یافت نشد", "danger")
+            return RedirectResponse(f"/plans/{plan_id}", status_code=303)
+        count = (
+            await session.execute(select(func.count(PlanTarget.id)).where(PlanTarget.plan_id == plan_id))
+        ).scalar_one()
+        if count <= 1:
+            flash(request, "حداقل یک اینباند باید برای پلن باقی بماند", "warning")
+        else:
+            await session.delete(target)
+            flash(request, "اینباند از پلن حذف شد")
+        await session.commit()
+    return RedirectResponse(f"/plans/{plan_id}", status_code=303)
 
 
 @router.post("/plans/{plan_id}/delete")
@@ -446,8 +535,11 @@ async def server_delete(request: Request, server_id: int):
         used = (
             await session.execute(select(func.count(Plan.id)).where(Plan.server_id == server_id))
         ).scalar_one()
-        if used:
-            flash(request, f"روی این سرور {used} پلن تعریف شده؛ اول پلن‌ها را حذف یا منتقل کنید", "warning")
+        target_used = (
+            await session.execute(select(func.count(PlanTarget.id)).where(PlanTarget.server_id == server_id))
+        ).scalar_one()
+        if used or target_used:
+            flash(request, f"روی این سرور {used} پلن و {target_used} تارگت تعریف شده؛ اول آن‌ها را حذف یا منتقل کنید", "warning")
         else:
             await session.delete(server)
             flash(request, "سرور حذف شد")
@@ -702,6 +794,111 @@ async def payments_page(request: Request, status: str = "", ptype: str = ""):
     return await render(request, "payments.html", page="payments", payments=payments, status=status, ptype=ptype)
 
 
+# ==================== کدهای تخفیف ====================
+
+
+def _parse_coupon_expiry(raw: str):
+    """تاریخ میلادی YYYY-MM-DD را به پایان روز تهران (UTC naive) تبدیل می‌کند."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        naive = datetime.strptime(raw, "%Y-%m-%d")
+        local_end = naive.replace(hour=23, minute=59, second=59)
+        return local_end.replace(tzinfo=TZ).astimezone(timezone.utc).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+@router.get("/coupons", response_class=HTMLResponse)
+async def coupons_page(request: Request):
+    async with get_session() as session:
+        coupons = (
+            await session.execute(select(Coupon).order_by(Coupon.created_at.desc(), Coupon.id.desc()))
+        ).scalars().all()
+    return await render(request, "coupons.html", page="coupons", coupons=coupons)
+
+
+@router.post("/coupons/new")
+async def coupon_new(request: Request):
+    form = await checked_form(request)
+    code = str(form.get("code", "")).strip().upper()
+    if not code or len(code) > 32:
+        flash(request, "کد تخفیف باید بین ۱ تا ۳۲ کاراکتر باشد", "danger")
+        return RedirectResponse("/coupons", status_code=303)
+    try:
+        percent = int(str(form.get("percent", "") or 0).strip())
+        fixed = int(str(form.get("fixed_amount", "") or 0).strip())
+        max_uses = int(str(form.get("max_uses", "") or 0).strip())
+    except (TypeError, ValueError):
+        flash(request, "مقادیر عددی کد تخفیف معتبر نیستند", "danger")
+        return RedirectResponse("/coupons", status_code=303)
+    if not 0 <= percent <= 100 or fixed < 0 or max_uses < 0:
+        flash(request, "درصد، مبلغ یا سقف استفاده معتبر نیست", "danger")
+        return RedirectResponse("/coupons", status_code=303)
+    if percent <= 0 and fixed <= 0:
+        flash(request, "درصد یا مبلغ ثابت تخفیف را وارد کنید", "danger")
+        return RedirectResponse("/coupons", status_code=303)
+    expires_raw = str(form.get("expires_at", "")).strip()
+    expires_at = _parse_coupon_expiry(expires_raw)
+    if expires_raw and expires_at is None:
+        flash(request, "تاریخ انقضا باید به صورت YYYY-MM-DD باشد", "danger")
+        return RedirectResponse("/coupons", status_code=303)
+    async with get_session() as session:
+        dup = (
+            await session.execute(select(Coupon.id).where(Coupon.code == code))
+        ).first()
+        if dup:
+            flash(request, "این کد قبلا ثبت شده است", "danger")
+            return RedirectResponse("/coupons", status_code=303)
+        session.add(
+            Coupon(
+                code=code,
+                percent=percent,
+                fixed_amount=fixed,
+                max_uses=max_uses,
+                expires_at=expires_at,
+                is_active=form.get("is_active") == "on",
+            )
+        )
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            flash(request, "این کد قبلا ثبت شده است", "danger")
+            return RedirectResponse("/coupons", status_code=303)
+    flash(request, f"کد تخفیف {code} ساخته شد")
+    return RedirectResponse("/coupons", status_code=303)
+
+
+@router.post("/coupons/{coupon_id}/toggle")
+async def coupon_toggle(request: Request, coupon_id: int):
+    await checked_form(request)
+    async with get_session() as session:
+        coupon = await session.get(Coupon, coupon_id)
+        if coupon is None:
+            flash(request, "کد تخفیف یافت نشد", "danger")
+            return RedirectResponse("/coupons", status_code=303)
+        coupon.is_active = not coupon.is_active
+        await session.commit()
+    flash(request, "وضعیت کد تخفیف تغییر کرد")
+    return RedirectResponse("/coupons", status_code=303)
+
+
+@router.post("/coupons/{coupon_id}/delete")
+async def coupon_delete(request: Request, coupon_id: int):
+    await checked_form(request)
+    async with get_session() as session:
+        coupon = await session.get(Coupon, coupon_id)
+        if coupon is None:
+            flash(request, "کد تخفیف یافت نشد", "danger")
+            return RedirectResponse("/coupons", status_code=303)
+        await session.delete(coupon)
+        await session.commit()
+    flash(request, "کد تخفیف حذف شد")
+    return RedirectResponse("/coupons", status_code=303)
+
+
 # ==================== پیام همگانی ====================
 
 _broadcast_state = {"running": False, "sent": 0, "failed": 0, "total": 0, "text": ""}
@@ -855,7 +1052,25 @@ async def settings_page(request: Request):
     async with get_session() as session:
         values = {k: await get_setting(session, k) for k in SETTING_KEYS}
         base_url = settings.base_url
-    return await render(request, "settings.html", page="settings", values=values, base_url=base_url)
+        trial_plan = (
+            await session.execute(
+                select(Plan)
+                .where(Plan.is_trial == True)  # noqa: E712
+                .options(selectinload(Plan.server))
+            )
+        ).scalars().first()
+        servers = (
+            await session.execute(select(Server).where(Server.is_active == True))  # noqa: E712
+        ).scalars().all()
+    return await render(
+        request,
+        "settings.html",
+        page="settings",
+        values=values,
+        base_url=base_url,
+        trial_plan=trial_plan,
+        servers=servers,
+    )
 
 
 @router.post("/settings")
@@ -880,8 +1095,16 @@ async def settings_submit(request: Request):
         if value < minimum or (maximum is not None and value > maximum):
             flash(request, "محدوده یکی از مقادیر عددی تنظیمات معتبر نیست", "danger")
             return RedirectResponse("/settings", status_code=303)
+    if "force_channel" in form:
+        channel = str(form.get("force_channel", "")).strip().lstrip("@").strip()
+        if channel and (any(char.isspace() for char in channel) or "/" in channel):
+            flash(request, "یوزرنیم کانال اجباری معتبر نیست", "danger")
+            return RedirectResponse("/settings", status_code=303)
+        form["force_channel"] = channel
     async with get_session() as session:
         for key in SETTING_KEYS:
+            if key == "trial_enabled":
+                continue  # با فرم جداگانه اشتراک آزمایشی ذخیره می‌شود
             if key == "zibal_test_mode":
                 value = "1" if form.get(key) == "on" else "0"
             elif key in form:
@@ -891,6 +1114,54 @@ async def settings_submit(request: Request):
             await set_setting(session, key, value)
         await session.commit()
     flash(request, "تنظیمات ذخیره شد")
+    return RedirectResponse("/settings", status_code=303)
+
+
+@router.post("/settings/trial")
+async def settings_trial(request: Request):
+    form = await checked_form(request)
+    enabled = "1" if form.get("enabled") == "on" else "0"
+    try:
+        server_id = int(str(form.get("server_id", "") or 0).strip())
+        inbound_id = int(str(form.get("inbound_id", "") or 0).strip())
+        traffic_gb = int(str(form.get("traffic_gb", "1") or 1).strip())
+        hours = int(str(form.get("duration_hours", "2") or 2).strip())
+    except (TypeError, ValueError):
+        flash(request, "مقادیر اشتراک آزمایشی معتبر نیستند", "danger")
+        return RedirectResponse("/settings", status_code=303)
+    if traffic_gb < 0 or hours < 1:
+        flash(request, "حجم نمی‌تواند منفی باشد و مدت باید حداقل یک ساعت باشد", "danger")
+        return RedirectResponse("/settings", status_code=303)
+    async with get_session() as session:
+        trial = (
+            await session.execute(select(Plan).where(Plan.is_trial == True))  # noqa: E712
+        ).scalars().first()
+        if server_id:
+            server = await session.get(Server, server_id)
+            if server is None or not server.is_active:
+                flash(request, "سرور انتخاب‌شده فعال نیست", "danger")
+                return RedirectResponse("/settings", status_code=303)
+        if server_id and inbound_id:
+            if trial is None:
+                trial = Plan(name="اشتراک آزمایشی رایگان", price=0, is_trial=True)
+                session.add(trial)
+            trial.price = 0
+            trial.traffic_gb = traffic_gb
+            trial.duration_hours = hours
+            trial.server_id = server_id
+            trial.inbound_id = inbound_id
+            trial.limit_ip = 1
+            trial.is_active = True
+            trial.description = "اشتراک آزمایشی رایگان - هر کاربر یک بار"
+        await set_setting(session, "trial_enabled", enabled)
+        await session.commit()
+        valid = trial is not None and bool(trial.server_id) and bool(trial.inbound_id)
+        if enabled and valid:
+            flash(request, "اشتراک آزمایشی ذخیره و فعال شد")
+        elif enabled:
+            flash(request, "اشتراک آزمایشی فعال شد اما سرور/اینباند انتخاب نشده؛ دکمه آزمایشی نمایش داده نمی‌شود", "warning")
+        else:
+            flash(request, "اشتراک آزمایشی غیرفعال شد")
     return RedirectResponse("/settings", status_code=303)
 
 
